@@ -1,0 +1,11 @@
+# 備份與匯出檔含有個人持倉資料，不要上傳
+*.json
+*.csv
+!manifest.webmanifest
+
+# 系統與編輯器檔案
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.claude/

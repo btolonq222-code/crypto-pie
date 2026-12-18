@@ -1,0 +1,17 @@
+{
+  "name": "加密貨幣資產配置圓餅圖",
+  "short_name": "資產圓餅圖",
+  "description": "以台幣計價的加密貨幣資產追蹤：持倉、損益、配置圓餅圖與歷史走勢",
+  "lang": "zh-Hant",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f6f8fa",
+  "theme_color": "#3887f7",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "icons/icon.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}
