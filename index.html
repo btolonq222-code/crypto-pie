@@ -133,8 +133,8 @@
     tr.tx-editing td { background: var(--btn-soft); }
     #tx-list .btn { padding:3px 8px; font-size:13px; }
     #tx-recon, #coin-chart-wrap { margin:8px 0; }
-    #tx-yearly-wrap { margin:8px 0; }
-    #tx-yearly-wrap summary { cursor:pointer; color: var(--accent); font-weight:bold; }
+    #tx-yearly-wrap, .tx-details { margin:8px 0; }
+    #tx-yearly-wrap summary, .tx-details summary { cursor:pointer; color: var(--accent); font-weight:bold; }
     tr.tx-total td { border-top:2px solid var(--line); }
     #tx-import-bar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:8px 0; }
     #tx-import-panel { border:1px solid var(--line); border-radius:8px; padding:10px 12px; margin:8px 0; }
@@ -209,11 +209,27 @@
           <option value="yearly">年度已實現損益</option>
           <option value="history">資產歷史</option>
         </select>
+        <button class="btn soft" id="sync-toggle" onclick="toggleSyncPanel()">☁ 雲端同步</button>
       </div>
       <label class="group"><input type="checkbox" id="auto-backup" onchange="setAutoBackup(this.checked)"> 每日自動下載備份</label>
     </div>
     <div class="backup-tip" id="backup-tip">
       ※ 每天會自動下載一次備份，檔名格式：crypto_assets_YYYY-MM-DD.json，請定期刪除「下載」資料夾裡的舊備份。
+    </div>
+
+    <div class="section-box" id="sync-panel" hidden style="margin-bottom:10px;">
+      <div class="sub-title">雲端同步（GitHub Gist）</div>
+      <div class="muted" style="font-size:13px;">把資料存到你自己 GitHub 帳號的私人 Gist，電腦和手機填同一組設定就能同步。需要一個只有 gist 權限的 token（<a href="https://github.com/settings/tokens/new?scopes=gist&amp;description=crypto-pie" target="_blank" rel="noopener">建立 token</a>）。私人 Gist 只要知道網址就能看到，<b>建議設定加密密碼</b>，雲端只會存加密後的內容。token 和密碼只存在這台裝置的瀏覽器裡。</div>
+      <div class="alert-form" style="margin-top:6px;">
+        <input type="password" id="sync-token" placeholder="GitHub token" autocomplete="off">
+        <input type="text" id="sync-gist" placeholder="Gist ID（第一次上傳會自動建立）" spellcheck="false" autocomplete="off">
+        <input type="password" id="sync-pass" placeholder="加密密碼（建議）" autocomplete="new-password">
+        <label><input type="checkbox" id="sync-auto"> 自動同步</label>
+        <button class="btn" onclick="saveSyncCfg()">儲存設定</button>
+        <button class="btn soft" onclick="syncPush(true)">上傳</button>
+        <button class="btn soft" onclick="syncPull(true)">下載</button>
+      </div>
+      <div id="sync-status" class="muted" style="font-size:13px;"></div>
     </div>
 
     <div class="input-group">
@@ -278,7 +294,7 @@
           <select id="tx-coin"></select>
           <input type="number" id="tx-qty" min="0" step="any" placeholder="數量">
           <input type="number" id="tx-price" min="0" step="any" placeholder="單價 (TWD)">
-          <button class="btn soft" id="tx-fillprice" onclick="fillTxPrice()" title="帶入目前的台幣價格">帶入現價</button>
+          <button class="btn soft" id="tx-fillprice" onclick="fillTxPrice()" title="帶入這個日期的台幣市價（今天用即時價格，過去的日子用當天收盤價）">帶入市價</button>
           <input type="number" id="tx-fee" min="0" step="any" placeholder="手續費 (TWD，可空白)">
           <input type="text" id="tx-note" maxlength="60" placeholder="備註（可空白）">
           <button class="btn" id="tx-submit" onclick="submitTx()">新增交易</button>
@@ -290,6 +306,7 @@
           <button class="btn soft" onclick="$('tx-import-file').click()">匯入交易所紀錄</button>
           <input type="file" id="tx-import-file" accept=".csv,.zip" multiple hidden>
           <button class="btn soft" id="tx-import-undo" onclick="undoLastImport()" hidden></button>
+          <button class="btn soft" id="tx-value-ins" onclick="valueZeroCostIns()" hidden title="用轉入當天的市價當成本"></button>
           <span class="muted" style="font-size:13px;">支援 OKX 的「委託紀錄 Order History」、「交易帳單 Trading History」（zip / CSV）與 MAX 提領紀錄 CSV，可一次選多個檔案。</span>
         </div>
         <div id="tx-import-panel" hidden></div>
@@ -307,6 +324,14 @@
           <div class="muted" id="coin-chart-note" style="font-size:13px;"></div>
         </div>
         <details id="tx-yearly-wrap" hidden><summary>年度已實現損益</summary><div id="tx-yearly"></div></details>
+        <details id="tx-monthly-wrap" class="tx-details" hidden><summary>每月投入與損益</summary>
+          <canvas id="monthlyChart" height="90"></canvas>
+          <div class="muted" id="tx-monthly-note" style="font-size:13px;"></div>
+        </details>
+        <details id="tx-bench-wrap" class="tx-details" hidden><summary>績效比較：同樣的錢改買別的幣</summary>
+          <div class="alert-form" style="margin-top:6px;">比較對象 <select id="bench-coin"></select> <button class="btn" id="bench-btn" onclick="runBenchmark()">計算</button></div>
+          <div id="tx-bench"></div>
+        </details>
         <div class="tx-filter" id="tx-filter-wrap">篩選：<select id="tx-filter"></select></div>
         <div id="tx-list"></div>
       </div>
@@ -317,7 +342,7 @@
         <h4 id="hist-title">資產總值歷史走勢</h4>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <div class="seg" id="hist-range">
-            <button data-range="7">7 天</button><button data-range="30">30 天</button><button data-range="90">90 天</button><button data-range="180">180 天</button>
+            <button data-range="7">7 天</button><button data-range="30">30 天</button><button data-range="90">90 天</button><button data-range="180">180 天</button><button data-range="365">1 年</button><button data-range="0">全部</button>
           </div>
           <div class="seg" id="hist-cur">
             <button data-cur="USD">USD</button><button data-cur="TWD">TWD</button>
@@ -326,6 +351,15 @@
       </div>
       <canvas id="historyChart" height="90"></canvas>
       <div id="history-stats" class="history-stats"></div>
+      <details id="hist-rebuild-wrap" class="tx-details">
+        <summary>從交易紀錄回推歷史走勢</summary>
+        <div class="muted" style="font-size:13px;margin-top:4px;">用交易紀錄算出每天的持有數量與成本，乘上當天收盤價（Binance／OKX／CoinGecko）和匯率，補上網頁沒有開的日子，最多約 3 年。沒有交易紀錄的幣以目前數量計算；今天的紀錄仍由即時價格記錄。</div>
+        <div class="alert-form" style="margin-top:6px;">
+          <select id="hist-rebuild-mode"><option value="fill">只補沒有紀錄的日子</option><option value="all">全部重算（覆蓋已記錄的日子，今天除外）</option></select>
+          <button class="btn" id="hist-rebuild-btn" onclick="rebuildHistory()">開始回推</button>
+        </div>
+        <div id="hist-rebuild-status" style="font-size:13px;"></div>
+      </details>
     </div>
 
     <div class="section">
@@ -350,7 +384,7 @@
 
   <script>
     /* ================= 基本設定 ================= */
-    const HISTORY_DAYS = 180;
+    const HISTORY_DAYS = 1100;               // 歷史紀錄最多保留約 3 年（可從交易紀錄回推）
     const COIN_LIST_TTL = 7*24*60*60*1000;   // 幣種清單每 7 天重新下載
     const FX_TTL = 10*60*1000;               // 匯率快取 10 分鐘
     const FX_DEFAULT = 32.0;                 // 從未成功抓過匯率時的後備值
@@ -390,6 +424,16 @@
 
     // 舊版的交易所代號快取（可能存到錯的代號），改成每次直接查幣種清單
     ['binanceSymbolCache','cmcSymbolCache','okxSymbolCache'].forEach(k=>localStorage.removeItem(k));
+
+    // 雲端同步設定與狀態（實作在後面「雲端同步」）
+    let syncCfg = Object.assign({token:'', gist:'', pass:'', auto:false}, loadJSON('sync_cfg', {}) || {});
+    let syncState = loadJSON('sync_state', {}) || {}; // {lastSyncAt: 上次同步時本機資料的修改時間, remoteAt: 上次看到的雲端修改時間}
+    let syncTimer = null, syncBusy = false, lastPullAt = 0;
+    // 投資組合或提醒被使用者修改：記下時間，自動同步時排程上傳
+    function markLocalChange(){
+      localStorage.setItem('local_updated_at', String(Date.now()));
+      if(syncCfg.auto && syncCfg.token){ clearTimeout(syncTimer); syncTimer = setTimeout(()=>{ syncTimer = null; syncPush(false); }, 20000); }
+    }
 
     /* ================= 投資組合 ================= */
     function newPfId(){ return 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2,6); }
@@ -553,7 +597,7 @@
     }else{
       portfolios = portfolios.map(normalizePortfolio);
     }
-    function savePortfolios(){ saveJSON('portfolios', portfolios); }
+    function savePortfolios(){ saveJSON('portfolios', portfolios); markLocalChange(); }
 
     let activePf = localStorage.getItem('active_portfolio') || portfolios[0].id;
     function fixActivePf(){
@@ -843,6 +887,111 @@
         if(isCG) cgBlockedUntil = Date.now() + wait;
         await sleep(wait);
       }
+    }
+
+    /* ================= 歷史價格（USD 日收盤） ================= */
+    // 來源依序：Binance 日 K（可回溯多年）→ OKX 日 K → CoinGecko（免費版只有近 365 天）。
+    // 交易所代號可能撞名，拿最後一天的價格和目前價格比對，差超過 25% 就不採用。只放記憶體，6 小時內重用。
+    const STABLE_IDS = new Set(['tether','usd-coin','dai','first-digital-usd','true-usd','paypal-usd','binance-usd','ethena-usde']);
+    const histUsdMem = {}; // id → {from, ts, prices:{日期: usd}}
+    function addDays(date, n){ const d = new Date(date + 'T00:00:00'); d.setDate(d.getDate() + n); return localDateStr(d); }
+    const klineDate = ms => new Date(ms).toISOString().slice(0, 10); // 交易所日 K 以 UTC 日期分日
+    async function fetchBinanceDaily(sym, fromMs){
+      const out = {};
+      let start = fromMs;
+      for(let page = 0; page < 6; page++){
+        const r = await apiFetch(`https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(sym)}USDT&interval=1d&startTime=${start}&limit=1000`, {retries: 1});
+        if(!r.ok) break; // 400 = 沒有這個交易對
+        const k = await r.json();
+        if(!Array.isArray(k) || !k.length) break;
+        for(const c of k){ const v = parseFloat(c[4]); if(v > 0) out[klineDate(c[0])] = v; }
+        if(k.length < 1000) break;
+        start = k[k.length - 1][0] + 864e5;
+      }
+      return Object.keys(out).length ? out : null;
+    }
+    async function fetchOkxDaily(sym, fromMs){
+      const out = {};
+      let after = '';
+      for(let page = 0; page < 15; page++){
+        const r = await apiFetch(`https://www.okx.com/api/v5/market/history-candles?instId=${encodeURIComponent(sym)}-USDT&bar=1Dutc&limit=100${after ? '&after=' + after : ''}`, {retries: 1});
+        if(!r.ok) break;
+        const j = await r.json();
+        const d = Array.isArray(j.data) ? j.data : [];
+        if(!d.length) break;
+        for(const c of d){ const v = parseFloat(c[4]); if(v > 0) out[klineDate(Number(c[0]))] = v; }
+        const oldest = Number(d[d.length - 1][0]);
+        if(oldest <= fromMs || d.length < 100) break;
+        after = String(oldest);
+      }
+      return Object.keys(out).length ? out : null;
+    }
+    async function fetchCgDaily(id){
+      const r = await apiFetch(`https://api.coingecko.com/api/v3/coins/${encodeURIComponent(id)}/market_chart?vs_currency=usd&days=365`);
+      if(!r.ok) return null;
+      const j = await r.json(), out = {};
+      for(const [ts, v] of (Array.isArray(j.prices) ? j.prices : [])) if(Number(v) > 0) out[localDateStr(new Date(ts))] = Number(v);
+      return Object.keys(out).length ? out : null;
+    }
+    const firstKey = m => Object.keys(m).sort()[0];
+    // 回傳 {日期: usd}，盡量涵蓋 from ～ 今天
+    async function getUsdHistory(id, from){
+      const c = histUsdMem[id];
+      if(c && c.from <= from && Date.now() - c.ts < 6*60*60*1000) return c.prices;
+      let prices = {};
+      if(STABLE_IDS.has(id)){
+        for(let d = from, end = localDateStr(); d <= end; d = addDays(d, 1)) prices[d] = 1; // 穩定幣視為 1 美元
+      }else{
+        const fromMs = Date.parse(from + 'T00:00:00Z');
+        const cur = lastPrices[id] ? Number(lastPrices[id].usd) : 0;
+        const sane = m => {
+          if(!m) return null;
+          const ks = Object.keys(m).sort();
+          if(cur > 0 && Math.abs(m[ks[ks.length - 1]] / cur - 1) > 0.25) return null; // 可能是同代號的別的幣
+          return m;
+        };
+        const sym = await exchangeSymbol(id);
+        if(sym){
+          prices = sane(await fetchBinanceDaily(sym, fromMs).catch(()=>null)) || {};
+          const fk = firstKey(prices);
+          if(!fk || fk > addDays(from, 3)){
+            const okx = sane(await fetchOkxDaily(sym, fromMs).catch(()=>null));
+            if(okx) prices = Object.assign({}, okx, prices);
+          }
+        }
+        const fk = firstKey(prices);
+        if(!fk || fk > addDays(from, 3)){
+          const cg = await fetchCgDaily(id).catch(()=>null);
+          if(cg) prices = Object.assign({}, cg, prices); // 交易所的資料較長，重疊時優先
+        }
+      }
+      histUsdMem[id] = {from, ts: Date.now(), prices};
+      return prices;
+    }
+    // 某天的價格；當天沒有就往前找最多 7 天
+    function priceOnDate(prices, date){
+      if(!prices) return null;
+      for(let i = 0; i < 8; i++){ const v = prices[i ? addDays(date, -i) : date]; if(v) return v; }
+      return null;
+    }
+    // items = [{coin, date}] → {'coin|date': 台幣價格 或 null}
+    async function histTwdPrices(items, onProgress){
+      const out = {};
+      if(!items.length) return out;
+      const from = {};
+      for(const it of items) if(!from[it.coin] || it.date < from[it.coin]) from[it.coin] = it.date;
+      const usd = {}, ids = Object.keys(from);
+      for(let k = 0; k < ids.length; k++){
+        if(onProgress) onProgress(k + 1, ids.length);
+        usd[ids[k]] = await getUsdHistory(ids[k], from[ids[k]]);
+      }
+      const {rates} = await getHistFxRates(items.map(i=>i.date));
+      const now = await getUsdToTwdRate();
+      for(const it of items){
+        const u = priceOnDate(usd[it.coin], it.date);
+        out[it.coin + '|' + it.date] = u ? u * (rates[it.date] || now) : null;
+      }
+      return out;
     }
 
     /* ================= USD→TWD 匯率 ================= */
@@ -1440,6 +1589,7 @@
 
     /* ================= 歷史 180 天 ================= */
     function pruneHistoryByDays(history, days){
+      if(!days) return history; // 0 = 全部
       const today = new Date();
       const cutoff = new Date(today.getFullYear(), today.getMonth(), today.getDate());
       cutoff.setDate(cutoff.getDate() - (days - 1));
@@ -1454,6 +1604,7 @@
                 const e = {date:x.date, value:Number(x.value)};
                 if(Number(x.twd) > 0) e.twd = Number(x.twd);
                 if(x.cost !== undefined && x.cost !== null && isFinite(Number(x.cost)) && Number(x.cost) >= 0) e.cost = Number(x.cost);
+                if(x.est) e.est = true; // 從交易紀錄回推的
                 return e;
               })
               .sort((a,b)=>a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
@@ -1483,7 +1634,7 @@
     }
 
     let histView = Object.assign({range:180, cur:'USD'}, loadJSON('hist_view', {}));
-    if(![7,30,90,180].includes(histView.range)) histView.range = 180;
+    if(![7,30,90,180,365,0].includes(histView.range)) histView.range = 180;
     if(!['USD','TWD'].includes(histView.cur)) histView.cur = 'USD';
     function setHistView(patch){
       Object.assign(histView, patch);
@@ -1494,22 +1645,93 @@
     /* ---------- BTC 歷史價格（績效比較用） ---------- */
     let btcHist = loadJSON('btc_history', null); // {ts, prices:{'YYYY-MM-DD': usd}}
     let btcFetching = false, btcLastTry = 0;
-    async function ensureBtcHistory(){
-      if(btcHist && btcHist.prices && Date.now() - btcHist.ts < 6*60*60*1000) return; // 6 小時更新一次
-      if(btcFetching || Date.now() - btcLastTry < 10*60*1000) return;                  // 失敗後 10 分鐘內不重試
+    async function ensureBtcHistory(force = false){
+      const h = getHistory();
+      const need = h.length ? h[0].date : addDays(localDateStr(), -180);
+      const covered = btcHist && btcHist.prices && (btcHist.from || '9999') <= need;
+      if(!force && covered && Date.now() - btcHist.ts < 6*60*60*1000) return;         // 6 小時更新一次
+      if(btcFetching || (!force && Date.now() - btcLastTry < 10*60*1000)) return;       // 失敗後 10 分鐘內不重試
       btcFetching = true; btcLastTry = Date.now();
       try{
-        const r = await apiFetch(`https://api.coingecko.com/api/v3/coins/bitcoin/market_chart?vs_currency=usd&days=${HISTORY_DAYS}`);
-        if(!r.ok) throw new Error(`HTTP ${r.status}`);
-        const j = await r.json();
-        if(!Array.isArray(j.prices) || !j.prices.length) throw new Error('BTC 歷史價格格式不對');
-        const prices = {};
-        for(const [ts, v] of j.prices) if(Number(v) > 0) prices[localDateStr(new Date(ts))] = Number(v);
-        btcHist = {ts: Date.now(), prices};
+        const prices = await getUsdHistory('bitcoin', need);
+        if(!Object.keys(prices).length) throw new Error('抓不到 BTC 歷史價格');
+        btcHist = {ts: Date.now(), from: need, prices};
         saveJSON('btc_history', btcHist);
         renderHistoryChartAndStats();
       }catch(e){ console.warn('BTC 歷史價格抓取失敗', e); }
       finally{ btcFetching = false; }
+    }
+    async function rebuildHistory(){
+      const btn = $('hist-rebuild-btn'), st = $('hist-rebuild-status');
+      if(!portfolios.some(p=>p.txs.length)){ alert('需要先有交易紀錄，才能回推歷史走勢。'); return; }
+      const today = localDateStr(), end = addDays(today, -1), minStart = addDays(today, -(HISTORY_DAYS - 1));
+      let start = portfolios.flatMap(p=>p.txs).reduce((m, t)=>t.date < m ? t.date : m, today);
+      if(start < minStart) start = minStart;
+      if(start > end){ alert('交易紀錄都是今天的，還沒有可以回推的日子。'); return; }
+      const mode = $('hist-rebuild-mode').value;
+      btn.disabled = true;
+      try{
+        // 需要價格的幣：有交易紀錄的幣，加上沒有交易紀錄的手動持倉
+        const manualOf = p => p.cryptos.filter(id=>!isTxCoin(p, id) && Number(p.holding[id]) > 0);
+        const ids = [...new Set(portfolios.flatMap(p=>[...p.txs.map(t=>t.coin), ...manualOf(p)]))];
+        const usd = {};
+        for(let k = 0; k < ids.length; k++){
+          st.textContent = `下載歷史價格中…（${k + 1}/${ids.length}：${coinSymbol(ids[k])}）`;
+          usd[ids[k]] = await getUsdHistory(ids[k], start);
+        }
+        const noPrice = new Set(ids.filter(id=>!Object.keys(usd[id]).some(d=>d >= addDays(start, -7) && d <= end)));
+        const dates = [];
+        for(let d = start; d <= end; d = addDays(d, 1)) dates.push(d);
+        st.textContent = '下載歷史匯率中…';
+        const {rates} = await getHistFxRates(dates, (k, n)=>{ st.textContent = `下載歷史匯率中…（${k}/${n}）`; });
+        const nowRate = await getUsdToTwdRate();
+        st.textContent = '計算中…';
+        const P = portfolios.map(p=>({p, i: 0, st: {}, manual: manualOf(p)}));
+        const entries = [];
+        let skipped = 0;
+        for(const d of dates){
+          let v = 0, cost = 0, costOk = true, ok = true;
+          const add = (id, q, c) => {
+            if(noPrice.has(id)) return;
+            const u = priceOnDate(usd[id], d);
+            if(!u){ ok = false; return; }
+            v += q * u;
+            if(c === null) costOk = false; else cost += c;
+          };
+          for(const x of P){
+            while(x.i < x.p.txs.length && x.p.txs[x.i].date <= d){ const t = x.p.txs[x.i++]; stepTx(x.st[t.coin] || (x.st[t.coin] = newTxStat()), t); }
+            for(const [id, s] of Object.entries(x.st)) if(s.qty > 0) add(id, s.qty, s.cost);
+            for(const id of x.manual){ const q = Number(x.p.holding[id]), c = Number(x.p.cost[id]); add(id, q, c > 0 ? q * c : null); }
+          }
+          if(!ok || !(v > 0)){ skipped++; continue; }
+          const e = {date: d, value: v, twd: v * (rates[d] || nowRate), est: true};
+          if(costOk) e.cost = cost;
+          entries.push(e);
+        }
+        const hist = getHistory(), have = new Set(hist.map(h=>h.date));
+        const use = mode === 'all' ? entries : entries.filter(e=>!have.has(e.date));
+        const notes = [];
+        if(noPrice.size) notes.push(`找不到歷史價格、沒有計入：${[...noPrice].map(coinSymbol).join('、')}`);
+        if(skipped) notes.push(`有 ${skipped} 天因為缺少價格而略過`);
+        const manualAll = [...new Set(P.flatMap(x=>x.manual))];
+        if(manualAll.length) notes.push(`沒有交易紀錄的 ${manualAll.map(coinSymbol).join('、')} 以目前數量計算`);
+        if(!use.length){ st.textContent = '沒有需要補的日子。' + (notes.length ? notes.join('；') + '。' : ''); return; }
+        const over = use.filter(e=>have.has(e.date)).length;
+        if(!confirm(`回推 ${use[0].date} ～ ${use[use.length - 1].date}：新增 ${use.length - over} 天${over ? `、覆蓋 ${over} 天` : ''}。` +
+                    `${notes.length ? '\n\n' + notes.join('\n') : ''}\n\n確定要寫入歷史紀錄嗎？`)){ st.textContent = ''; return; }
+        const map = new Map(hist.map(h=>[h.date, h]));
+        for(const e of use) map.set(e.date, e);
+        const merged = [...map.values()].sort((a, b)=>a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
+        try{ saveJSON('asset_history', pruneHistoryByDays(merged, HISTORY_DAYS)); }
+        catch(e){ st.textContent = '瀏覽器儲存空間不足，沒有寫入。'; return; }
+        st.textContent = `已回推 ${use.length} 天。` + (notes.length ? notes.join('；') + '。' : '');
+        ensureBtcHistory(true);
+        if(histView.range && use[0].date < addDays(today, -(histView.range - 1))) setHistView({range: 0});
+        else renderHistoryChartAndStats();
+      }catch(e){
+        console.warn('回推歷史失敗', e);
+        st.textContent = '回推失敗（可能被 API 限流），請稍後再試。';
+      }finally{ btn.disabled = false; }
     }
     function btcUsdAt(date){
       if(date === localDateStr() && lastPrices.bitcoin && isValidPrice(lastPrices.bitcoin)) return Number(lastPrices.bitcoin.usd);
@@ -1519,6 +1741,8 @@
     let historyChart = null;
     function renderHistoryChartAndStats(){
       const isTWD = histView.cur === 'TWD';
+      const rangeTxt = histView.range ? `近 ${histView.range} 天` : '全部期間';
+      let hasEst = false;
       let approx = false;
       const pts = pruneHistoryByDays(getHistory(), histView.range).map(h=>{
         const usd = Number(h.value);
@@ -1531,6 +1755,7 @@
         // 成本是台幣；USD 檢視時用當天匯率換算
         const c = h.cost === undefined ? null : (isTWD ? h.cost : h.cost / fx);
         const btc = btcUsdAt(h.date);
+        if(h.est) hasEst = true;
         return {date: h.date, v, c, btc: btc ? (isTWD ? btc * fx : btc) : null};
       });
       // BTC 基準線：假設期初資產全部換成 BTC 之後的價值
@@ -1570,14 +1795,14 @@
       });
 
       const el = $('history-stats');
-      if(!pts.length){ el.innerHTML = `近 ${histView.range} 天尚無歷史紀錄（每天取得完整價格後會自動記錄一筆）。`; return; }
+      if(!pts.length){ el.innerHTML = `${rangeTxt}尚無歷史紀錄（每天取得完整價格後會自動記錄一筆）。`; return; }
       let max = pts[0], min = pts[0];
       for(const p of pts){ if(p.v > max.v) max = p; if(p.v < min.v) min = p; }
       const first = pts[0], last = pts[pts.length-1];
       const diff = last.v - first.v;
       const pct = first.v > 0 ? diff / first.v * 100 : 0;
       const lines = [];
-      lines.push(`近 ${histView.range} 天：最高 <b>${M(fmtMoney(max.v))}</b>（${max.date}）｜最低 <b>${M(fmtMoney(min.v))}</b>（${min.date}）` +
+      lines.push(`${rangeTxt}：最高 <b>${M(fmtMoney(max.v))}</b>（${max.date}）｜最低 <b>${M(fmtMoney(min.v))}</b>（${min.date}）` +
         `｜期間變化 <b class="${signCls(diff)}">${M(fmtSigned(diff))}（${fmtPct(pct)}）</b>` +
         `<span class="muted">（${first.date} → ${last.date}）</span>`);
 
@@ -1610,6 +1835,7 @@
       const notes = [];
       if(perf.length) notes.push('期間變化與最大回撤都包含期間加碼或減碼的影響；「扣除加減碼後損益」需要當天有記錄投入成本（所有持倉都有填買入均價或有交易紀錄時才會記錄）。');
       if(approx) notes.push('較早的紀錄沒有存台幣值，以目前匯率換算，僅供參考。');
+      if(hasEst) notes.push('部分日子是從交易紀錄回推的（每日收盤價估算）。');
       if(notes.length) lines.push(`<span class="muted" style="font-size:13px;">※ ${notes.join('<br>※ ')}</span>`);
       el.innerHTML = lines.join('<br>');
     }
@@ -1617,7 +1843,7 @@
     /* ================= 價格提醒 ================= */
     let priceAlerts = loadJSON('price_alerts', []);
     if(!Array.isArray(priceAlerts)) priceAlerts = [];
-    function savePriceAlerts(){ saveJSON('price_alerts', priceAlerts); }
+    function savePriceAlerts(){ saveJSON('price_alerts', priceAlerts); markLocalChange(); }
 
     function renderAlertForm(){
       const sel = $('alert-target');
@@ -1764,6 +1990,9 @@
       const undoN = li && p && li.pfId === p.id ? p.txs.filter(t=>t.batch === li.batch).length : 0;
       $('tx-import-undo').hidden = !undoN;
       $('tx-import-undo').textContent = `復原上次匯入（${undoN} 筆）`;
+      const zeroIns = p ? p.txs.filter(t=>t.type === 'in' && !(t.price > 0)).length : 0;
+      $('tx-value-ins').hidden = !zeroIns;
+      $('tx-value-ins').textContent = `替零成本轉入估價（${zeroIns} 筆）`;
       $('tx-type-help').hidden = !p;
       if(!$('tx-date').value) $('tx-date').value = localDateStr();
       // 幣種下拉（只能選目前投資組合裡的幣種）
@@ -1785,6 +2014,8 @@
       // 各幣種彙總、年度報表、對帳、單幣走勢
       renderTxSummary();
       renderTxYearly();
+      renderTxMonthly();
+      renderBenchSelect();
       checkRecon();
       if(coinChartState) renderCoinChart();
       if(!all.length){ $('tx-list').innerHTML = ''; return; }
@@ -1896,6 +2127,122 @@
         <thead><tr><th>年度</th><th>幣種</th><th>賣出次數</th><th>賣出數量</th><th>賣出收入</th><th>賣出成本</th><th>交易手續費</th><th>扣幣損失</th><th>已實現損益</th></tr></thead>
         <tbody>${rows}</tbody></table></div>
         <div class="muted" style="font-size:13px;margin-top:4px;">金額為台幣。賣出成本依平均成本法計算；扣幣損失是以幣支付的手續費（提領費、Gas 等）被扣掉部分的成本。可以從上方「匯出 CSV」下載。</div>`;
+    }
+
+    /* ---------- 每月投入與損益（不含穩定幣） ---------- */
+    let monthlyChart = null;
+    function renderTxMonthly(){
+      const wrap = $('tx-monthly-wrap');
+      const p = curPf(), pfs = p ? [p] : portfolios;
+      const has = pfs.some(q=>q.txs.some(t=>!STABLE_IDS.has(t.coin)));
+      wrap.hidden = !has;
+      if(monthlyChart){ monthlyChart.destroy(); monthlyChart = null; }
+      if(!has || !wrap.open) return;
+      const by = {};
+      for(const q of pfs){
+        const st = {};
+        for(const t of q.txs){
+          const sc = st[t.coin] || (st[t.coin] = newTxStat()), before = sc.realized;
+          stepTx(sc, t);
+          if(STABLE_IDS.has(t.coin)) continue;
+          const k = t.date.slice(0, 7), m = by[k] || (by[k] = {buy:0, sell:0, realized:0});
+          if(t.type === 'buy' || t.type === 'in') m.buy += t.qty * t.price + t.fee;
+          else if(t.type === 'sell') m.sell += t.qty * t.price - t.fee;
+          m.realized += sc.realized - before;
+        }
+      }
+      const keys = Object.keys(by).sort();
+      if(!keys.length){ $('tx-monthly-note').textContent = ''; return; }
+      const months = [];
+      let [y, mo] = keys[0].split('-').map(Number);
+      const [ly, lm] = keys[keys.length - 1].split('-').map(Number);
+      while(y < ly || (y === ly && mo <= lm)){ months.push(`${y}-${String(mo).padStart(2, '0')}`); if(++mo > 12){ mo = 1; y++; } }
+      const rows = months.map(m=>by[m] || {buy:0, sell:0, realized:0});
+      monthlyChart = new Chart($('monthlyChart').getContext('2d'), {
+        type:'bar',
+        data:{labels: months, datasets:[
+          {type:'bar', label:'買入／轉入成本', data: rows.map(r=>r.buy), backgroundColor:'rgba(56,135,247,0.75)', stack:'flow'},
+          {type:'bar', label:'賣出收入', data: rows.map(r=>-r.sell), backgroundColor:'rgba(233,78,78,0.75)', stack:'flow'},
+          {type:'line', label:'已實現損益', data: rows.map(r=>r.realized), borderColor:'#4caf50', backgroundColor:'#4caf50', borderWidth:2, pointRadius:2, tension:.2}
+        ]},
+        options:{
+          aspectRatio: window.innerWidth < 700 ? 1.4 : 300 / 90,
+          interaction:{mode:'index', intersect:false},
+          scales:{x:{stacked:true}, y:{stacked:false, ticks:{display: !privacyOn}}},
+          plugins:{tooltip:{callbacks:{label: ctx => `${ctx.dataset.label}：${privacyOn ? MASK : ctx.datasetIndex === 2 ? fmtSigned(ctx.parsed.y, 0) : 'NT$ ' + fmtMoney(Math.abs(ctx.parsed.y), 0)}`}}}
+        }
+      });
+      const tBuy = rows.reduce((t, r)=>t + r.buy, 0), tSell = rows.reduce((t, r)=>t + r.sell, 0);
+      const last12 = rows.slice(-12), avg = last12.reduce((t, r)=>t + r.buy, 0) / last12.length;
+      $('tx-monthly-note').textContent = `合計投入 ${M(fmtMoney(tBuy, 0))}、賣出收入 ${M(fmtMoney(tSell, 0))}、淨投入 ${M(fmtMoney(tBuy - tSell, 0))} TWD；` +
+        `近 ${last12.length} 個月平均每月投入 ${M(fmtMoney(avg, 0))} TWD。不含穩定幣；賣出顯示為負值。`;
+    }
+
+    /* ---------- 績效比較：同樣的錢改買別的幣 ---------- */
+    function renderBenchSelect(){
+      const p = curPf(), pfs = p ? [p] : portfolios;
+      $('tx-bench-wrap').hidden = !pfs.some(q=>q.txs.some(t=>!STABLE_IDS.has(t.coin)));
+      const sel = $('bench-coin'), prev = sel.value || 'bitcoin';
+      const ids = [...new Set(['bitcoin', 'ethereum', ...viewCoins().filter(id=>!STABLE_IDS.has(id))])];
+      sel.innerHTML = ids.map(id=>`<option value="${esc(id)}">${esc(getCoinDisplayName(id))}</option>`).join('');
+      sel.value = ids.includes(prev) ? prev : 'bitcoin';
+    }
+    async function runBenchmark(){
+      const p = curPf(), pfs = p ? [p] : portfolios, out = $('tx-bench'), btn = $('bench-btn'), bench = $('bench-coin').value;
+      // 實際的現金流與目前市值（不含穩定幣）
+      const flows = [];
+      let value = 0, priced = true;
+      for(const q of pfs){
+        for(const [id, st] of Object.entries(txStatsOf(q))){
+          if(STABLE_IDS.has(id)) continue;
+          flows.push(...st.flows);
+          if(st.qty > 0){ const pr = priceOf(lastPrices, id).twd; if(pr) value += st.qty * pr; else priced = false; }
+        }
+      }
+      if(!flows.length){ out.innerHTML = '<div class="muted">沒有可以比較的投入紀錄（需要有成本的買入或轉入）。</div>'; return; }
+      if(!priced){ out.innerHTML = '<div class="warn">有幣種還沒有目前價格，請等價格更新後再試。</div>'; return; }
+      flows.sort((a, b)=>a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+      btn.disabled = true;
+      out.innerHTML = '<div class="muted">下載歷史價格中…</div>';
+      try{
+        const first = flows[0][0], today = localDateStr(), sym = esc(coinSymbol(bench));
+        const usd = await getUsdHistory(bench, first);
+        const {rates} = await getHistFxRates(flows.map(f=>f[0]));
+        const now = await getUsdToTwdRate();
+        const px = d => { const u = priceOnDate(usd, d); return u ? u * (rates[d] || now) : null; };
+        const curPx = priceOf(lastPrices, bench).twd || (priceOnDate(usd, today) || 0) * now;
+        if(!curPx || !px(first)){ out.innerHTML = `<div class="warn">找不到 ${sym} 在 ${first} 的價格（可能當時還沒上市，或被 API 限流），無法比較。</div>`; return; }
+        // 依現金流在比較對象上買賣：投入就買、取回就賣（不夠賣就全部賣掉）
+        const sim = list => {
+          let units = 0, miss = 0, short = false;
+          for(const [d, a] of list){
+            const pr = px(d);
+            if(!pr){ miss++; continue; }
+            if(a < 0) units += -a / pr;
+            else{ const u = a / pr; if(u > units * (1 + 1e-9)){ short = true; units = 0; } else units -= u; }
+          }
+          return {value: units * curPx, miss, short};
+        };
+        const invested = flows.reduce((t, [, a])=>t + (a < 0 ? -a : 0), 0), withdrawn = flows.reduce((t, [, a])=>t + (a > 0 ? a : 0), 0);
+        const lumpFlows = [[first, -invested], ...flows.filter(f=>f[1] > 0)];
+        const dca = sim(flows), lump = sim(lumpFlows);
+        const row = (name, val, fl) => {
+          const pnl = val + withdrawn - invested, irr = xirr(val > 0 ? [...fl, [today, val]] : fl);
+          return `<tr><td>${name}</td><td>${M(fmtMoney(val, 0))}</td><td class="${signCls(pnl)}">${M(fmtSigned(pnl, 0))}</td>
+            <td class="${signCls(pnl)}">${fmtPct(invested > 0 ? pnl / invested * 100 : 0)}</td><td>${irr === null ? '-' : `<span class="${signCls(irr)}">${fmtPct(irr * 100)}</span>`}</td></tr>`;
+        };
+        const notes = [`期間 ${first} ～ ${today}，總投入 ${M(fmtMoney(invested, 0))}、已取回 ${M(fmtMoney(withdrawn, 0))} TWD（不含穩定幣）。`,
+          `投入＝買入與有成本的轉入，取回＝賣出與轉出（以成本計）；比較情境用 ${sym} 當天收盤價在同一天買賣。`];
+        if(dca.short || lump.short) notes.push(`有幾次取回的金額超過比較情境當時的持有，以全部賣出計算。`);
+        if(dca.miss || lump.miss) notes.push(`有 ${Math.max(dca.miss, lump.miss)} 筆找不到 ${sym} 當天的價格，已略過。`);
+        out.innerHTML = `<div class="table-wrap"><table>
+          <thead><tr><th>情境</th><th>目前市值 (TWD)</th><th>總損益 (TWD)</th><th>報酬率</th><th>年化報酬</th></tr></thead>
+          <tbody>${row('實際投資', value, flows)}${row(`同樣的時間與金額改買 ${sym}`, dca.value, flows)}${row(`全部金額在 ${first} 一次買 ${sym}`, lump.value, lumpFlows)}</tbody></table></div>
+          <div class="muted" style="font-size:13px;margin-top:4px;">${notes.join('')}</div>`;
+      }catch(e){
+        console.warn('績效比較失敗', e);
+        out.innerHTML = '<div class="warn">計算失敗（可能被 API 限流），請稍後再試。</div>';
+      }finally{ btn.disabled = false; }
     }
 
     /* ---------- 對帳：輸入實際持有，自動補上差額 ---------- */
@@ -2040,8 +2387,19 @@
       $('coin-chart-note').textContent = notes.join(' ');
     }
 
-    function fillTxPrice(){
-      const id = $('tx-coin').value;
+    async function fillTxPrice(){
+      const id = $('tx-coin').value, date = $('tx-date').value;
+      if(id && /^\d{4}-\d{2}-\d{2}$/.test(date) && date < localDateStr()){
+        const btn = $('tx-fillprice');
+        btn.disabled = true; btn.textContent = '查詢中…';
+        try{
+          const v = (await histTwdPrices([{coin: id, date}]))[id + '|' + date];
+          if(!v){ alert(`找不到 ${date} 的價格，請手動輸入單價。`); return; }
+          $('tx-price').value = +v.toPrecision(10);
+        }catch(e){ alert('查詢歷史價格失敗，請稍後再試或手動輸入。'); }
+        finally{ btn.disabled = false; btn.textContent = '帶入市價'; }
+        return;
+      }
       const pr = id ? priceOf(lastPrices, id) : null;
       if(!pr || !pr.twd){ alert('目前沒有這個幣種的價格，請手動輸入單價。'); return; }
       $('tx-price').value = +pr.twd.toPrecision(10);
@@ -2254,13 +2612,15 @@
         if(r.includes('Order ID') && r.includes('Avg. Filled Price')){ hi = i; fmt = 'order'; break; }
         if(r.includes('Order id') && r.includes('Balance Change')){ hi = i; fmt = 'bill'; break; }
         if(r.slice(0, 5).join(',').toLowerCase() === 'date,currency,amount,txid,status'){ hi = i; fmt = 'max'; break; }
+        if(r.includes('Date(UTC)') && (r.includes('Pair') || r.includes('Market'))){ hi = i; fmt = 'binance'; break; }
       }
-      if(hi < 0) throw new Error('看不出是哪種匯出檔（支援 OKX 的 Order History、Trading History 與 MAX 提領紀錄）');
+      if(hi < 0) throw new Error('看不出是哪種匯出檔（支援 OKX 的 Order History、Trading History、MAX 提領紀錄與 Binance 現貨成交紀錄）');
       const h = rows[hi].map(c=>c.trim());
       const col = n => { const i = h.indexOf(n); if(i < 0) throw new Error(`缺少欄位「${n}」`); return i; };
       const optCol = n => h.indexOf(n);
       const data = rows.slice(hi + 1).filter(r=>r.length >= h.length - 1 && r.some(c=>c.trim()));
-      const res = fmt === 'order' ? parseOkxOrders(data, col) : fmt === 'bill' ? parseOkxBill(data, col, optCol) : parseMaxWithdrawals(data, col);
+      const res = fmt === 'order' ? parseOkxOrders(data, col) : fmt === 'bill' ? parseOkxBill(data, col, optCol) :
+                  fmt === 'binance' ? parseBinanceTrades(data, h) : parseMaxWithdrawals(data, col);
       res.format = fmt;
       return res;
     }
@@ -2291,7 +2651,9 @@
         // 買入的手續費從收到的幣扣、賣出要多付出被扣的幣
         const qty = +(side === 'buy' ? gross - feeBase : gross + feeBase).toPrecision(12);
         if(!(qty > 0)){ sk.other++; continue; }
-        recs.push({src: 'okx:' + r[iId].trim(), time, date: time.slice(0, 10), sym: base, side, qty, priceUsd: price, feeUsd, kind: 'trade'});
+        const feeQ = fee > 0 && feeU !== base && isUsdQuote(feeU) ? fee : 0;
+        const quoteAmt = side === 'buy' ? -(gross * price + feeQ) : gross * price - feeQ; // 計價幣的增減
+        recs.push({src: 'okx:' + r[iId].trim(), time, date: time.slice(0, 10), sym: base, side, qty, priceUsd: price, feeUsd, kind: 'trade', ex: 'OKX', quote, quoteAmt});
       }
       return {recs, sk, otherTypes: {}};
     }
@@ -2312,7 +2674,7 @@
           const coin = r[iBU].trim().toUpperCase(), bc = impNum(r[iBC]);
           if(!coin || !bc) continue;
           recs.push({src: 'okx-bill:' + r[iId].trim(), time, date: time.slice(0, 10), sym: coin, side: bc > 0 ? 'in' : 'out',
-                     qty: Math.abs(bc), priceUsd: 0, feeUsd: 0, kind: 'transfer'});
+                     qty: Math.abs(bc), priceUsd: 0, feeUsd: 0, kind: 'transfer', ex: 'OKX'});
         }else if(/swap|futures|option|margin/i.test(tt)) swapOrders.add(r[iOid].trim());
         else otherTypes[tt || '?'] = (otherTypes[tt || '?'] || 0) + 1;
       }
@@ -2321,11 +2683,13 @@
         const [base, quote] = rows[0][iSym].trim().toUpperCase().split('-');
         if(!base || !quote){ sk.other++; continue; }
         if(!isUsdQuote(quote)){ sk.quote++; continue; }
-        let net = 0, amt = 0, val = 0, feeUsd = 0, time = rows[0][iTime].trim();
+        let net = 0, amt = 0, val = 0, feeUsd = 0, qnet = 0, time = rows[0][iTime].trim();
         for(const r of rows){
           const t = r[iTime].trim(); if(t < time) time = t;
           const fp = (iFPU >= 0 && impNum(r[iFPU])) || impNum(r[iFP]);
-          if(r[iBU].trim().toUpperCase() === base){
+          const bu = r[iBU].trim().toUpperCase();
+          if(bu === quote) qnet += impNum(r[iBC]);
+          if(bu === base){
             net += impNum(r[iBC]);
             const a = Math.abs(impNum(r[iAmt]));
             amt += a; val += a * fp;
@@ -2341,7 +2705,7 @@
         }
         const qty = +Math.abs(net).toPrecision(12);
         if(!(qty > 0) || !(amt > 0) || !(val > 0)){ sk.other++; continue; }
-        recs.push({src: 'okx:' + oid, time, date: time.slice(0, 10), sym: base, side: net > 0 ? 'buy' : 'sell', qty, priceUsd: val / amt, feeUsd, kind: 'trade'});
+        recs.push({src: 'okx:' + oid, time, date: time.slice(0, 10), sym: base, side: net > 0 ? 'buy' : 'sell', qty, priceUsd: val / amt, feeUsd, kind: 'trade', ex: 'OKX', quote, quoteAmt: qnet});
       }
       return {recs, sk, otherTypes};
     }
@@ -2358,11 +2722,72 @@
         if(!cur || !(qty > 0) || !/^\d{4}-\d{2}-\d{2}/.test(time)){ sk.other++; continue; }
         const txid = r[iTx].trim();
         recs.push({src: 'max:' + (txid || `${time}|${cur}|${qty}`), time: time.slice(0, 19), date: time.slice(0, 10), sym: cur,
-                   side: 'in', qty, priceUsd: 0, feeUsd: 0, kind: 'max'});
+                   side: 'in', qty, priceUsd: 0, feeUsd: 0, kind: 'max', ex: 'MAX'});
       }
       return {recs, sk, otherTypes: {}};
     }
-    const IMP_FMT_LABEL = {bill: 'OKX 交易帳單', order: 'OKX 委託紀錄', max: 'MAX 提領紀錄'};
+    // Binance 現貨成交紀錄（Trade History）：
+    //  新版 Date(UTC), Pair, Side, Price, Executed, Amount, Fee（數量欄位帶單位，例如 0.001BTC）
+    //  舊版 Date(UTC), Market, Type, Price, Amount, Total, Fee, Fee Coin
+    // 時間是 UTC，轉成本地時間；沒有訂單編號，用內容組出來源代碼去除重複。
+    const BN_QUOTES = ['FDUSD','USDT','USDC','TUSD','BUSD','DAI','USD'];
+    // 「0.001BTC」→ [0.001, 'BTC']；hint 是交易對拆出來的代號（處理 1INCH 這種開頭是數字的代號）
+    function splitUnit(v, hint){
+      const x = String(v || '').trim().replace(/,/g, '');
+      if(hint && x.toUpperCase().endsWith(hint)) return [parseFloat(x.slice(0, -hint.length)), hint];
+      const m = x.match(/^(-?[\d.]+)\s*([A-Za-z][A-Za-z0-9]*)?$/);
+      return m ? [parseFloat(m[1]), (m[2] || '').toUpperCase()] : [NaN, ''];
+    }
+    function splitPair(pair){
+      const x = String(pair || '').toUpperCase().replace(/[-_/\s]/g, '');
+      for(const q of BN_QUOTES) if(x.endsWith(q) && x.length > q.length) return [x.slice(0, -q.length), q];
+      return [x, ''];
+    }
+    function utcToLocal(s){
+      const d = new Date(String(s).trim().replace(' ', 'T') + 'Z');
+      if(isNaN(d)) return null;
+      const z = n => String(n).padStart(2, '0');
+      return `${localDateStr(d)} ${z(d.getHours())}:${z(d.getMinutes())}:${z(d.getSeconds())}`;
+    }
+    function parseBinanceTrades(data, h){
+      const ix = n => h.indexOf(n);
+      const iDate = ix('Date(UTC)'), iPair = ix('Pair') >= 0 ? ix('Pair') : ix('Market'), iSide = ix('Side') >= 0 ? ix('Side') : ix('Type'),
+            iExec = ix('Executed'), iAmt = ix('Amount'), iTotal = ix('Total'), iFee = ix('Fee'), iFeeCoin = ix('Fee Coin');
+      if(iSide < 0 || iAmt < 0 || (iExec < 0 && iTotal < 0)) throw new Error('Binance 檔案缺少必要欄位');
+      const recs = [], sk = {swap:0, quote:0, other:0, feeOther:0, fiat:0}, seenKey = {};
+      for(const r of data){
+        const time = utcToLocal(r[iDate]), side = String(r[iSide]).trim().toLowerCase();
+        let [base, quote] = splitPair(r[iPair]);
+        let qty, quoteTotal;
+        if(iExec >= 0){
+          const [q, qu] = splitUnit(r[iExec], base), [a, au] = splitUnit(r[iAmt], quote);
+          qty = q; quoteTotal = a;
+          if(qu) base = qu;
+          if(au) quote = au;
+        }else{ qty = parseFloat(r[iAmt]); quoteTotal = parseFloat(r[iTotal]); }
+        if(!time || (side !== 'buy' && side !== 'sell') || !(qty > 0) || !(quoteTotal > 0) || !base || !quote){ sk.other++; continue; }
+        if(!isUsdQuote(quote)){ sk.quote++; continue; }
+        let fee, feeU;
+        if(iFeeCoin >= 0){ fee = parseFloat(r[iFee]); feeU = String(r[iFeeCoin]).trim().toUpperCase(); }
+        else [fee, feeU] = splitUnit(r[iFee], [base, quote, 'BNB'].find(u=>String(r[iFee]).toUpperCase().trim().endsWith(u)));
+        if(!(fee > 0)) fee = 0;
+        const price = quoteTotal / qty;
+        let feeBase = 0, feeUsd = 0, feeQ = 0;
+        if(fee > 0){
+          if(feeU === base){ feeBase = fee; feeUsd = fee * price; }
+          else if(isUsdQuote(feeU)){ feeUsd = fee; feeQ = fee; }
+          else sk.feeOther++; // 例如用 BNB 付手續費
+        }
+        const net = +(side === 'buy' ? qty - feeBase : qty + feeBase).toPrecision(12);
+        if(!(net > 0)){ sk.other++; continue; }
+        const key = [r[iDate], r[iPair], side, r[iExec >= 0 ? iExec : iAmt], quoteTotal].join('|').trim();
+        seenKey[key] = (seenKey[key] || 0) + 1; // 同一秒、同內容的多筆成交
+        recs.push({src: 'binance:' + key + '#' + seenKey[key], time, date: time.slice(0, 10), sym: base, side, qty: net, priceUsd: price, feeUsd,
+                   kind: 'trade', ex: 'Binance', quote, quoteAmt: side === 'buy' ? -(quoteTotal + feeQ) : quoteTotal - feeQ});
+      }
+      return {recs, sk, otherTypes: {}};
+    }
+    const IMP_FMT_LABEL = {bill: 'OKX 交易帳單', order: 'OKX 委託紀錄', max: 'MAX 提領紀錄', binance: 'Binance 成交紀錄'};
 
     // 歷史美元兌台幣匯率（fawazahmed0/currency-api，經 jsDelivr；只送出日期）
     let fxHist = loadJSON('fx_hist', {});
@@ -2483,10 +2908,13 @@
         for(const f of parsed){
           for(const k in sk) sk[k] += f.sk[k] || 0;
           for(const [k, v] of Object.entries(f.otherTypes)) otherTypes[k] = (otherTypes[k] || 0) + v;
-          for(const r of f.recs){
+          // 計價幣（USDT、USDC…）的增減：選了「同時記錄計價幣」才會匯入
+          const quoteRecs = f.recs.filter(r=>r.quote && r.quoteAmt && STABLE_SYMS.has(r.quote)).map(r=>({src: r.src + '#q', time: r.time, date: r.date,
+            sym: r.quote, side: r.quoteAmt < 0 ? 'sell' : 'buy', qty: +Math.abs(r.quoteAmt).toPrecision(12), priceUsd: 1, feeUsd: 0, kind: 'quote', ex: r.ex}));
+          for(const r of [...f.recs, ...quoteRecs]){
             if(seen.has(r.src)){ dupFile++; continue; }
             seen.add(r.src);
-            if(existing.has(r.src)){ dupOld++; continue; }
+            if(existing.has(r.src)){ if(r.kind !== 'quote') dupOld++; continue; }
             recs.push(r);
           }
         }
@@ -2505,7 +2933,7 @@
         if(!impState || impState.pfId !== p.id || curPf() !== p){ closeImport(); return; } // 期間切換了投資組合
         impState = {pfId: p.id, busy: null, files: parsed.map(f=>`${f.name}（${IMP_FMT_LABEL[f.format]}）`),
                     errors, recs, sk, otherTypes, dupFile, dupOld, coins,
-                    from: '', to: '', includeTransfer: false, merge: true, fx: 'hist', maxDir: 'in', reconcile: true};
+                    from: '', to: '', includeTransfer: false, merge: true, fx: 'hist', maxDir: 'in', reconcile: true, valueIns: true, trackQuote: false};
         renderImportPanel();
       }catch(e){
         impState = null; renderImportPanel();
@@ -2515,7 +2943,7 @@
     function closeImport(){ impState = null; renderImportPanel(); }
     function impFiltered(){
       const s = impState;
-      return s.recs.filter(r=>(s.includeTransfer || r.kind !== 'transfer') && (!s.from || r.date >= s.from) && (!s.to || r.date <= s.to))
+      return s.recs.filter(r=>(s.includeTransfer || r.kind !== 'transfer') && (s.trackQuote || r.kind !== 'quote') && (!s.from || r.date >= s.from) && (!s.to || r.date <= s.to))
                    .map(r=>r.kind === 'max' && r.side !== s.maxDir ? Object.assign({}, r, {side: s.maxDir}) : r);
     }
     // 匯入時對帳：原本手動輸入持有、還沒有交易紀錄的幣，匯入後補差額讓數量維持不變
@@ -2557,7 +2985,8 @@
         else after[id] = Object.assign({}, after[id], {qty: after[id].qty - plan.qty});
       }
       const cnt = sym => { const c = per[sym]; return c ? c.buy + c.sell + c.in + c.out : 0; };
-      const syms = Object.keys(s.coins).sort((a, b)=>cnt(b) - cnt(a) || a.localeCompare(b));
+      const syms = Object.keys(s.coins).filter(sym=>s.recs.some(r=>r.sym === sym && (s.trackQuote || r.kind !== 'quote')))
+                                       .sort((a, b)=>cnt(b) - cnt(a) || a.localeCompare(b));
       const rows = syms.map((sym, i)=>{
         const o = s.coins[sym], c = per[sym] || {buy:0, sell:0, in:0, out:0}, n = cnt(sym);
         const idOk = impIdOk(o.id);
@@ -2568,7 +2997,7 @@
           const a = after[o.id], b = before[o.id];
           if(a && a.oversell && !(b && b.oversell)) warns.push('<span class="warn">⚠ 有賣出/轉出超過當時持有（紀錄不含充值或更早的買入），超出部分以零成本計算</span>');
           const plan = plans[o.id];
-          if(plan) warns.push(`<span class="muted">對帳：${plan.kind === 'in' ? `在 ${plan.date} 補期初轉入 +${M(fmtQty(plan.qty))}（成本 ${plan.price ? fmtPrice(plan.price, 'zh-TW') : 0} TWD）` : `今天補轉出 −${M(fmtQty(plan.qty))}`}，維持目前持有</span>`);
+          if(plan) warns.push(`<span class="muted">對帳：${plan.kind === 'in' ? `在 ${plan.date} 補期初轉入 +${M(fmtQty(plan.qty))}（成本 ${plan.price ? fmtPrice(plan.price, 'zh-TW') + ' TWD' : s.valueIns ? '用當天市價' : '0'}）` : `今天補轉出 −${M(fmtQty(plan.qty))}`}，維持目前持有</span>`);
           else if(!b && Number(p.holding[o.id]) > 0 && !s.reconcile) warns.push(`<span class="warn">目前手動輸入的持有數量會改由交易計算</span>`);
           if(!o.auto) warns.push('<span class="muted">依市值排名自動選擇，請確認</span>');
         }
@@ -2584,17 +3013,20 @@
           <td>${counts}</td><td>${curQty}</td><td>${afterQty}</td><td>${warns.join('<br>')}</td></tr>`;
       }).join('');
 
-      const all = s.recs, nTr = all.filter(r=>r.kind === 'transfer').length, nMax = all.filter(r=>r.kind === 'max').length, nTrade = all.length - nTr - nMax;
+      const all = s.recs.filter(r=>r.kind !== 'quote'), nTr = all.filter(r=>r.kind === 'transfer').length, nMax = all.filter(r=>r.kind === 'max').length, nTrade = all.length - nTr - nMax;
+      const hasQuote = s.recs.some(r=>r.kind === 'quote');
+      const hasIns = recs.some(r=>r.side === 'in') || Object.values(plans).some(pl=>pl.kind === 'in' && !pl.price);
       const skipped = [s.sk.fiat && `台幣 ${s.sk.fiat} 筆`, s.sk.swap && `合約 ${s.sk.swap} 筆`, s.sk.quote && `非美元計價 ${s.sk.quote} 筆`, s.sk.other && `無法辨識 ${s.sk.other} 筆`,
                        s.dupFile && `檔案間重複 ${s.dupFile} 筆`, s.dupOld && `之前已匯入 ${s.dupOld} 筆`].filter(Boolean).join('、');
       const others = Object.entries(s.otherTypes).map(([k, v])=>`${esc(k)} ${v} 筆`).join('、');
       const first = all[0].date, last = all[all.length - 1].date;
       const notes = [];
       if(nTrade){
-        notes.push('只會記錄買賣的那個幣；USDT、USDC 等計價幣的餘額不會跟著增減。');
-        notes.push('OKX 的成交紀錄不含充值、提幣與在其他地方買的幣；出現「超過持有」提醒時，可以用對帳或補記「轉入」交易。');
+        if(!s.trackQuote) notes.push('只會記錄買賣的那個幣；USDT、USDC 等計價幣的餘額不會跟著增減（可勾選「同時記錄計價幣」）。');
+        notes.push('交易所的成交紀錄不含充值、提幣與在其他地方買的幣；出現「超過持有」提醒時，可以用對帳或補記「轉入」交易。');
       }
-      if(nMax) notes.push('MAX 的紀錄只有出入金、沒有買賣；轉入以零成本記錄，知道成本的話匯入後可以編輯單價。');
+      if(nMax) notes.push(`MAX 的紀錄只有出入金、沒有買賣；轉入${s.valueIns ? '以當天市價當成本' : '以零成本記錄'}，之後也可以編輯單價。`);
+      if(nTrade && s.sk.feeOther) notes.push('Binance 用 BNB 付的手續費沒有算進成本。');
       notes.push('同一份檔案重複匯入時，已匯入過的紀錄會自動略過。');
       if(s.fx === 'hist' && (s.from || first) < FX_HIST_MIN) notes.push(`歷史匯率資料從 ${FX_HIST_MIN} 開始，更早的交易用該日匯率換算。`);
       if(s.sk.feeOther) notes.push(`有 ${s.sk.feeOther} 筆手續費以其他幣（如 OKB）支付，沒有算進成本。`);
@@ -2609,6 +3041,8 @@
             <option value="in"${s.maxDir === 'in' ? ' selected' : ''}>轉入（從 MAX 提到這個投資組合）</option>
             <option value="out"${s.maxDir === 'out' ? ' selected' : ''}>轉出（從這個投資組合送走）</option></select></label>` : ''}
           ${reconAvail ? `<label title="原本手動輸入持有數量、還沒有交易紀錄的幣"><input type="checkbox" data-imp-opt="reconcile"${s.reconcile ? ' checked' : ''}> 以目前持有數量對帳（少的補成最早一筆轉入，成本用表格的買入均價；多的記成今天轉出）</label>` : ''}
+          ${hasQuote ? `<label><input type="checkbox" data-imp-opt="quote"${s.trackQuote ? ' checked' : ''}> 同時記錄計價幣（USDT、USDC…）的增減：買幣時減少、賣幣時增加</label>` : ''}
+          ${hasIns ? `<label><input type="checkbox" data-imp-opt="valueins"${s.valueIns ? ' checked' : ''}> 成本為 0 的轉入（含對帳補的期初）用當天市價當成本（自動下載歷史價格）</label>` : ''}
           <label><input type="checkbox" data-imp-opt="merge"${s.merge ? ' checked' : ''}> 同一天、同幣種、同方向的成交合併成一筆</label>
           <label>台幣換算 <select data-imp-opt="fx">
             <option value="hist"${s.fx === 'hist' ? ' selected' : ''}>成交當天的歷史匯率（自動下載）</option>
@@ -2639,6 +3073,12 @@
         else if(k === 'fx') s.fx = t.value;
         else if(k === 'maxdir') s.maxDir = t.value === 'out' ? 'out' : 'in';
         else if(k === 'reconcile') s.reconcile = t.checked;
+        else if(k === 'valueins') s.valueIns = t.checked;
+        else if(k === 'quote'){
+          s.trackQuote = t.checked;
+          // 打開時，把計價幣也勾選進來
+          if(t.checked) for(const r of s.recs) if(r.kind === 'quote' && impIdOk(s.coins[r.sym].id)) s.coins[r.sym].include = true;
+        }
       }
       else return;
       renderImportPanel();
@@ -2671,23 +3111,42 @@
         const id = s.coins[r.sym].id, rate = rates[r.date] || nowRate;
         const key = s.merge ? `${r.date}|${id}|${r.side}` : r.src;
         let g = groups.get(key);
-        if(!g){ g = {date: r.date, coin: id, type: r.side, qty: 0, val: 0, fee: 0, srcs: [], from: r.kind === 'max' ? 'MAX' : 'OKX'}; groups.set(key, g); list.push(g); }
+        if(!g){ g = {date: r.date, coin: id, type: r.side, qty: 0, val: 0, fee: 0, srcs: [], from: r.ex || 'OKX'}; groups.set(key, g); list.push(g); }
         g.qty += r.qty; g.val += r.qty * r.priceUsd * rate; g.fee += r.feeUsd * rate; g.srcs.push(r.src);
       }
-      const newTxs = list.map(g=>normalizeTx({date: g.date, coin: g.coin, type: g.type, qty: +g.qty.toPrecision(12),
+      const mkTx = g => normalizeTx({date: g.date, coin: g.coin, type: g.type, qty: +g.qty.toPrecision(12),
         price: g.val / g.qty, fee: g.fee, note: g.srcs.length > 1 ? `${g.from} 匯入（${g.srcs.length} 筆合併）` : `${g.from} 匯入`,
-        src: g.srcs.join('|'), batch})).filter(Boolean);
+        src: g.srcs.join('|'), batch});
+      let newTxs = list.map(mkTx).filter(Boolean);
       const ids = [...new Set(newTxs.map(t=>t.coin))];
       // 原本手動輸入持有、沒有交易紀錄的幣：記下來，復原時可以還原
       const restore = {};
       for(const id of ids) if(!isTxCoin(p, id) && Number(p.holding[id]) > 0) restore[id] = {h: Number(p.holding[id]), c: Number(p.cost[id]) || 0};
       const plans = s.reconcile ? impReconPlans(p, ids, sortTxs([...p.txs, ...newTxs])) : {};
       const planList = Object.entries(plans);
+      // 成本為 0 的轉入（含對帳補的期初）：用當天市價當成本
+      let valNote = '';
+      const needVal = [...list.filter(g=>g.type === 'in' && !(g.val > 0)).map(g=>({coin: g.coin, date: g.date})),
+                       ...planList.filter(([, pl])=>pl.kind === 'in' && !(pl.price > 0)).map(([id, pl])=>({coin: id, date: pl.date}))];
+      if(s.valueIns && needVal.length){
+        s.busy = '下載歷史價格中…';
+        renderImportPanel();
+        let px = {};
+        try{ px = await histTwdPrices(needVal, (k, n)=>{ s.busy = `下載歷史價格中…（${k}/${n}）`; renderImportPanel(); }); }
+        catch(e){ console.warn('歷史價格下載失敗', e); }
+        finally{ s.busy = null; }
+        if(impState !== s || curPf() !== p){ if(impState === s) closeImport(); return; }
+        let got = 0;
+        for(const g of list) if(g.type === 'in' && !(g.val > 0)){ const v = px[g.coin + '|' + g.date]; if(v){ g.val = g.qty * v; got++; } }
+        for(const [id, pl] of planList) if(pl.kind === 'in' && !(pl.price > 0)){ const v = px[id + '|' + pl.date]; if(v){ pl.price = v; got++; } }
+        newTxs = list.map(mkTx).filter(Boolean);
+        valNote = `\n成本為 0 的轉入：${got}/${needVal.length} 筆用當天市價當成本${got < needVal.length ? '，其餘找不到價格維持 0' : ''}。`;
+      }
       const reconNote = planList.length ? `\n另外會依目前持有數量補 ${planList.length} 筆對帳交易（${planList.map(([id, pl])=>`${coinSymbol(id)} ${pl.kind === 'in' ? '+' : '−'}${fmtQty(pl.qty)}`).join('、')}）。` : '';
       const fxNote = s.fx === 'hist'
         ? (missing ? `\n其中 ${missing} 天抓不到歷史匯率，改用目前匯率 ${fmtMoney(nowRate, 3)}。` : '\n台幣金額依成交當天的匯率換算。')
         : `\n台幣金額一律用目前匯率 ${fmtMoney(nowRate, 3)} 換算。`;
-      if(!confirm(`要把 ${recs.length} 筆紀錄（整理成 ${newTxs.length} 筆交易）匯入「${p.name}」嗎？${fxNote}${reconNote}\n\n匯入後可以按「復原上次匯入」整批撤銷。`)){
+      if(!confirm(`要把 ${recs.length} 筆紀錄（整理成 ${newTxs.length} 筆交易）匯入「${p.name}」嗎？${fxNote}${reconNote}${valNote}\n\n匯入後可以按「復原上次匯入」整批撤銷。`)){
         renderImportPanel(); return;
       }
       const snap = JSON.stringify(p);
@@ -2720,6 +3179,30 @@
       renderAlertForm();
       fetchPrices();
       alert(`已匯入 ${newTxs.length} 筆交易${planList.length ? `，並補上 ${planList.length} 筆對帳交易` : ''}。`);
+    }
+    // 把成本為 0 的「轉入」改用當天市價當成本（例如 MAX 提領、資金劃轉、對帳補的期初）
+    async function valueZeroCostIns(){
+      const p = curPf();
+      if(!p) return;
+      const list = p.txs.filter(t=>t.type === 'in' && !(t.price > 0));
+      if(!list.length) return;
+      const btn = $('tx-value-ins');
+      btn.disabled = true;
+      let px;
+      try{ px = await histTwdPrices(list.map(t=>({coin: t.coin, date: t.date})), (k, n)=>{ btn.textContent = `查詢歷史價格中…（${k}/${n}）`; }); }
+      catch(e){ alert('查詢歷史價格失敗，請稍後再試。'); return; }
+      finally{ btn.disabled = false; renderTxSection(); }
+      if(curPf() !== p) return;
+      const ok = list.filter(t=>px[t.coin + '|' + t.date]);
+      if(!ok.length){ alert('這些轉入的日期都找不到歷史價格。'); return; }
+      const lines = ok.slice(0, 12).map(t=>`${t.date} ${coinSymbol(t.coin)} ${fmtQty(t.qty)} → 每單位 ${fmtPrice(px[t.coin + '|' + t.date], 'zh-TW')} TWD`);
+      if(!confirm(`找到 ${ok.length} 筆零成本轉入的當天市價，要用來當成本嗎？\n\n${lines.join('\n')}${ok.length > 12 ? `\n…還有 ${ok.length - 12} 筆` : ''}` +
+                  `${ok.length < list.length ? `\n\n另有 ${list.length - ok.length} 筆找不到價格，維持 0。` : ''}\n\n如果某些轉入本來就是零成本（例如別人送的），請按取消，之後逐筆編輯。`)) return;
+      for(const t of ok) t.price = px[t.coin + '|' + t.date];
+      applyTxs(p);
+      savePortfolios();
+      renderAll(lastPrices);
+      renderTxSection();
     }
     function undoLastImport(){
       const li = loadJSON('last_import', null), p = curPf();
@@ -2806,9 +3289,38 @@
       document.body.appendChild(a); a.click(); document.body.removeChild(a);
       setTimeout(()=>URL.revokeObjectURL(url), 1000);
     }
+    function buildBackup(){ return { version: 3, portfolios, active_portfolio: activePf, asset_history: getHistory(), price_alerts: priceAlerts }; }
     function downloadBackup(filename){
-      const data = { version: 3, portfolios, active_portfolio: activePf, asset_history: getHistory(), price_alerts: priceAlerts };
-      downloadBlob(filename, new Blob([JSON.stringify(data, null, 2)], {type:'application/json'}));
+      downloadBlob(filename, new Blob([JSON.stringify(buildBackup(), null, 2)], {type:'application/json'}));
+    }
+    // 套用備份（匯入 JSON、雲端同步共用）；mergeHistory：歷史紀錄合併而不是取代
+    function applyBackupData(data, {mergeHistory = false} = {}){
+      let pfs = null;
+      if(data && Array.isArray(data.portfolios) && data.portfolios.length) pfs = data.portfolios.map(normalizePortfolio);
+      else if(data && data.cryptos && data.holding) pfs = [normalizePortfolio({id:'p1', name:'我的資產', cryptos:data.cryptos, holding:data.holding})]; // 舊版備份
+      if(!pfs) return false;
+      portfolios = pfs;
+      saveJSON('portfolios', portfolios);
+      activePf = data.active_portfolio || portfolios[0].id;
+      fixActivePf();
+      localStorage.setItem('active_portfolio', activePf);
+      if(data.asset_history){
+        let h = sanitizeHistory(data.asset_history);
+        if(mergeHistory){
+          const m = new Map(getHistory().map(x=>[x.date, x]));
+          for(const x of h) if(!m.has(x.date) || !x.est || m.get(x.date).est) m.set(x.date, x); // 實際記錄優先於回推
+          h = [...m.values()].sort((a, b)=>a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
+        }
+        saveJSON('asset_history', pruneHistoryByDays(h, HISTORY_DAYS));
+      }
+      if(Array.isArray(data.price_alerts)){ priceAlerts = data.price_alerts; saveJSON('price_alerts', priceAlerts); }
+      renderPortfolioSelect();
+      renderAll(lastPrices);
+      renderHistoryChartAndStats();
+      renderAlertForm(); renderAlerts();
+      renderTxSection();
+      fetchPrices();
+      return true;
     }
     function exportData(){ downloadBackup('crypto_assets_backup_' + localDateStr() + '.json'); }
 
@@ -2835,27 +3347,165 @@
       reader.onload = function(evt){
         let data;
         try{ data = JSON.parse(evt.target.result); }catch(err){ alert("匯入格式錯誤"); return; }
-        let pfs = null;
-        if(data && Array.isArray(data.portfolios) && data.portfolios.length) pfs = data.portfolios.map(normalizePortfolio);
-        else if(data && data.cryptos && data.holding) pfs = [normalizePortfolio({id:'p1', name:'我的資產', cryptos:data.cryptos, holding:data.holding})]; // 舊版備份
-        if(!pfs){ alert("匯入格式錯誤"); return; }
+        const ok = data && ((Array.isArray(data.portfolios) && data.portfolios.length) || (data.cryptos && data.holding));
+        if(!ok){ alert("匯入格式錯誤"); return; }
         if(!confirm('匯入會覆蓋目前所有的投資組合資料，確定要匯入嗎？')) return;
-        portfolios = pfs;
-        savePortfolios();
-        activePf = data.active_portfolio || portfolios[0].id;
-        fixActivePf();
-        localStorage.setItem('active_portfolio', activePf);
-        if(data.asset_history) saveJSON('asset_history', pruneHistoryByDays(sanitizeHistory(data.asset_history), HISTORY_DAYS));
-        if(Array.isArray(data.price_alerts)){ priceAlerts = data.price_alerts; savePriceAlerts(); }
-        renderPortfolioSelect();
-        renderAll(lastPrices);
-        renderHistoryChartAndStats();
-        renderAlertForm(); renderAlerts();
-        renderTxSection();
-        fetchPrices();
+        applyBackupData(data);
+        markLocalChange();
       };
       reader.readAsText(file);
       e.target.value = '';
+    }
+
+    /* ================= 雲端同步（GitHub Gist） ================= */
+    // 資料（同匯出的備份 JSON，加上 updatedAt）存在使用者自己的私人 Gist；有設密碼時用 AES-GCM 加密。
+    // 衝突判斷：本機修改時間 local_updated_at 與雲端 updatedAt，對照上次同步時記下的 sync_state。
+    const SYNC_FILE = 'crypto-pie-data.json';
+    const localUpdatedAt = () => Number(localStorage.getItem('local_updated_at')) || 0;
+    function b64(u8){ let x = ''; for(let i = 0; i < u8.length; i += 0x8000) x += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(x); }
+    const unb64 = x => Uint8Array.from(atob(x), c=>c.charCodeAt(0));
+    async function syncKey(pass, salt){
+      if(!(globalThis.crypto && crypto.subtle)) throw new Error('這個瀏覽器環境不支援加密（需要 https）');
+      const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
+      return crypto.subtle.deriveKey({name:'PBKDF2', salt, iterations:200000, hash:'SHA-256'}, base, {name:'AES-GCM', length:256}, false, ['encrypt', 'decrypt']);
+    }
+    async function encodePayload(obj){
+      const json = JSON.stringify(obj);
+      if(!syncCfg.pass) return json;
+      const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+      const ct = new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM', iv}, await syncKey(syncCfg.pass, salt), new TextEncoder().encode(json)));
+      return JSON.stringify({enc:'AES-GCM-PBKDF2', updatedAt: obj.updatedAt, salt: b64(salt), iv: b64(iv), data: b64(ct)});
+    }
+    async function decodePayload(text){
+      const o = JSON.parse(text);
+      if(!o || !o.enc) return o;
+      if(!syncCfg.pass) throw new Error('雲端資料有加密，請填入加密密碼');
+      let pt;
+      try{ pt = await crypto.subtle.decrypt({name:'AES-GCM', iv: unb64(o.iv)}, await syncKey(syncCfg.pass, unb64(o.salt)), unb64(o.data)); }
+      catch(e){ throw new Error('解密失敗，加密密碼可能不對'); }
+      return JSON.parse(new TextDecoder().decode(pt));
+    }
+    async function gh(method, path, body){
+      const headers = {'Authorization': 'Bearer ' + syncCfg.token, 'Accept': 'application/vnd.github+json'};
+      if(body) headers['Content-Type'] = 'application/json';
+      const r = await fetch('https://api.github.com' + path, {method, headers, body: body ? JSON.stringify(body) : undefined});
+      if(r.status === 401) throw new Error('token 無效或已過期');
+      if(r.status === 404) throw new Error('找不到這個 Gist（ID 錯誤，或 token 沒有 gist 權限）');
+      if(!r.ok) throw new Error(`GitHub 回應 HTTP ${r.status}`);
+      return r.json();
+    }
+    async function fetchRemote(){
+      const g = await gh('GET', `/gists/${encodeURIComponent(syncCfg.gist)}`);
+      const f = g.files && g.files[SYNC_FILE];
+      if(!f) return null;
+      let text = f.content;
+      if(f.truncated){ // 超過 1 MB 時 API 只給部分內容
+        const r = await fetch(f.raw_url);
+        if(!r.ok) throw new Error('下載完整內容失敗');
+        text = await r.text();
+      }
+      return decodePayload(text);
+    }
+    function setSyncStatus(msg, warn){
+      const el = $('sync-status');
+      el.textContent = msg;
+      el.className = warn ? 'warn' : 'muted';
+      $('sync-toggle').title = msg;
+    }
+    function renderSyncBtn(){ $('sync-toggle').textContent = syncCfg.auto && syncCfg.token ? '☁ 自動同步中' : '☁ 雲端同步'; }
+    function toggleSyncPanel(){
+      const el = $('sync-panel');
+      el.hidden = !el.hidden;
+      if(el.hidden) return;
+      $('sync-token').value = syncCfg.token || '';
+      $('sync-gist').value = syncCfg.gist || '';
+      $('sync-pass').value = syncCfg.pass || '';
+      $('sync-auto').checked = !!syncCfg.auto;
+    }
+    function saveSyncCfg(){
+      const n = {token: $('sync-token').value.trim(), gist: $('sync-gist').value.trim().replace(/[#?].*$/, '').replace(/.*\//, ''),
+                 pass: $('sync-pass').value, auto: $('sync-auto').checked};
+      if(n.gist !== syncCfg.gist || n.pass !== syncCfg.pass) syncState = {}; // 換了 Gist 或密碼：重新判斷新舊
+      syncCfg = n;
+      saveJSON('sync_cfg', syncCfg);
+      saveJSON('sync_state', syncState);
+      $('sync-gist').value = n.gist;
+      renderSyncBtn();
+      setSyncStatus(n.token ? '設定已儲存。' : '設定已儲存（沒有 token，不會同步）。');
+      if(n.auto && n.token) n.gist ? syncPull(false) : syncPush(false);
+    }
+    async function syncPush(manual){
+      if(syncBusy) return;
+      if(!syncCfg.token){ if(manual) alert('請先填入 GitHub token 並按「儲存設定」。'); return; }
+      syncBusy = true;
+      setSyncStatus('上傳中…');
+      try{
+        if(syncCfg.gist){
+          // 先看雲端有沒有別台裝置的新資料，避免蓋掉
+          const remote = await fetchRemote().catch(e=>{ if(/解密|加密/.test(e.message)) throw e; return null; });
+          const rAt = remote ? Number(remote.updatedAt) || 0 : 0;
+          if(rAt > (syncState.remoteAt || 0)){
+            if(!manual){ syncBusy = false; await syncPull(false); return; }
+            if(!confirm(`雲端有其他裝置在 ${fmtTime(rAt)} 修改的資料，確定要用本機資料覆蓋嗎？`)){ setSyncStatus('已取消上傳。'); return; }
+          }
+        }
+        const updatedAt = localUpdatedAt() || Date.now();
+        const files = {[SYNC_FILE]: {content: await encodePayload(Object.assign(buildBackup(), {updatedAt}))}};
+        if(syncCfg.gist) await gh('PATCH', `/gists/${encodeURIComponent(syncCfg.gist)}`, {files});
+        else{
+          const g = await gh('POST', '/gists', {description: 'crypto-pie data', public: false, files});
+          syncCfg.gist = g.id;
+          saveJSON('sync_cfg', syncCfg);
+          $('sync-gist').value = g.id;
+        }
+        syncState = {lastSyncAt: updatedAt, remoteAt: updatedAt};
+        saveJSON('sync_state', syncState);
+        setSyncStatus(`已上傳（${fmtTime(Date.now())}）。Gist ID：${syncCfg.gist}`);
+      }catch(e){ setSyncStatus('上傳失敗：' + e.message, true); }
+      finally{ syncBusy = false; }
+    }
+    async function syncPull(manual){
+      if(syncBusy) return;
+      if(!syncCfg.token || !syncCfg.gist){ if(manual) alert('請先填入 token 和 Gist ID 並按「儲存設定」（或先在另一台裝置上傳一次）。'); return; }
+      syncBusy = true;
+      lastPullAt = Date.now();
+      setSyncStatus('檢查雲端資料中…');
+      let pushAfter = false;
+      try{
+        const remote = await fetchRemote();
+        if(!remote){ setSyncStatus('雲端還沒有資料，可以先上傳。'); return; }
+        const rAt = Number(remote.updatedAt) || 0;
+        const localDirty = localUpdatedAt() > (syncState.lastSyncAt || 0);
+        const remoteNew = rAt > (syncState.remoteAt || 0);
+        if(!manual && !remoteNew){
+          setSyncStatus(`已是最新（${fmtTime(Date.now())} 檢查）`);
+          pushAfter = localDirty && syncCfg.auto;
+          return;
+        }
+        if(manual || localDirty){
+          const msg = localDirty
+            ? `雲端資料（${fmtTime(rAt)} 修改）和這台裝置都有還沒同步的修改。\n\n按「確定」：用雲端資料覆蓋這台裝置。\n按「取消」：保留這台裝置的資料（之後上傳會覆蓋雲端）。`
+            : `要用雲端資料（${fmtTime(rAt)} 修改）覆蓋這台裝置的資料嗎？`;
+          if(!confirm(msg)){
+            if(localDirty){ syncState.remoteAt = rAt; saveJSON('sync_state', syncState); pushAfter = syncCfg.auto; }
+            setSyncStatus('已保留這台裝置的資料。');
+            return;
+          }
+        }
+        if(!applyBackupData(remote, {mergeHistory: true})) throw new Error('雲端資料格式不對');
+        localStorage.setItem('local_updated_at', String(rAt));
+        syncState = {lastSyncAt: rAt, remoteAt: rAt};
+        saveJSON('sync_state', syncState);
+        setSyncStatus(`已從雲端更新（資料修改於 ${fmtTime(rAt)}）`);
+      }catch(e){ setSyncStatus('下載失敗：' + e.message, true); }
+      finally{
+        syncBusy = false;
+        if(pushAfter) syncPush(false);
+      }
+    }
+    // 自動同步：開頁、回到分頁、每 10 分鐘檢查雲端；切到背景時把還沒上傳的修改送出
+    function autoSyncTick(gap = 10*60*1000){
+      if(syncCfg.auto && syncCfg.token && syncCfg.gist && Date.now() - lastPullAt > gap) syncPull(false);
     }
 
     /* ================= 自動刷新（每分鐘） ================= */
@@ -2869,6 +3519,7 @@
 
     function autoTick(){
       autoBackupIfNeeded();
+      autoSyncTick();
       ensureBtcHistory();
       fetchPrices();
       resetCountdown();
@@ -2886,6 +3537,8 @@
       }, 1000);
     }
     function onVisibilityChange(){
+      if(document.hidden && syncTimer){ clearTimeout(syncTimer); syncTimer = null; syncPush(false); }
+      if(!document.hidden) autoSyncTick(2*60*1000);
       if(document.hidden || !autoupdateEnable) return;
       // 回到前景：價格已經過期就馬上更新，否則接著倒數剩下的秒數
       const elapsed = (Date.now() - lastFetchAt) / 1000;
@@ -2946,6 +3599,7 @@
       renderAll(lastPrices);          // K 線會用新主題重建
       renderHistoryChartAndStats();
       if(coinChartState) renderCoinChart();
+      renderTxMonthly();
     }
 
     /* ================= K 線（依目前檢視的幣種全部顯示） ================= */
@@ -3071,6 +3725,8 @@
       startTicker();
       autoBackupIfNeeded();
       setTimeout(ensureBtcHistory, 8000); // 晚一點再抓，避免和開頁的抓價同時打 CoinGecko 被限流
+      renderSyncBtn();
+      setTimeout(autoSyncTick, 1500);
 
       document.addEventListener('visibilitychange', onVisibilityChange);
       window.addEventListener('online', ()=>{ fetchPrices(); resetCountdown(); });
@@ -3128,6 +3784,7 @@
       });
       $('tx-recon').addEventListener('input', updateReconPreview);
       $('tx-recon').addEventListener('keydown', e=>{ if(e.key === 'Enter' && e.target.tagName === 'INPUT'){ e.preventDefault(); applyRecon(); } });
+      $('tx-monthly-wrap').addEventListener('toggle', renderTxMonthly);
       $('coin-chart-mode').addEventListener('click', e=>{
         const b = e.target.closest('[data-mode]');
         if(b && coinChartState){ coinChartState.mode = b.dataset.mode; renderCoinChart(); }
