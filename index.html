@@ -128,6 +128,10 @@
     .tx-badge { font-size:11px; color: var(--muted); margin-left:4px; cursor:help; }
     .tx-form input[type="date"] { width:140px; }
     .tx-form input[type="number"] { width:120px; }
+    .tx-form input[type="text"] { width:150px; }
+    .tx-form.editing { outline:2px dashed var(--accent); outline-offset:4px; border-radius:4px; }
+    tr.tx-editing td { background: var(--btn-soft); }
+    #tx-list .btn { padding:3px 8px; font-size:13px; }
     .tx-filter { margin:10px 0 2px; }
     .tx-filter select { font-size:14px; padding:3px 6px; }
     .contrib-row { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
@@ -254,15 +258,22 @@
       <div class="section-box">
         <div class="alert-form tx-form" id="tx-form">
           <input type="date" id="tx-date">
-          <select id="tx-type"><option value="buy">買入</option><option value="sell">賣出</option></select>
+          <select id="tx-type">
+            <option value="buy">買入</option><option value="sell">賣出</option>
+            <option value="in">轉入</option><option value="reward">空投/質押收益</option>
+            <option value="out">轉出</option><option value="fee">扣幣手續費</option>
+          </select>
           <select id="tx-coin"></select>
           <input type="number" id="tx-qty" min="0" step="any" placeholder="數量">
           <input type="number" id="tx-price" min="0" step="any" placeholder="單價 (TWD)">
-          <button class="btn soft" onclick="fillTxPrice()" title="帶入目前的台幣價格">帶入現價</button>
+          <button class="btn soft" id="tx-fillprice" onclick="fillTxPrice()" title="帶入目前的台幣價格">帶入現價</button>
           <input type="number" id="tx-fee" min="0" step="any" placeholder="手續費 (TWD，可空白)">
-          <button class="btn" onclick="addTx()">新增交易</button>
+          <input type="text" id="tx-note" maxlength="60" placeholder="備註（可空白）">
+          <button class="btn" id="tx-submit" onclick="submitTx()">新增交易</button>
+          <button class="btn soft" id="tx-cancel" onclick="cancelTxEdit()" hidden>取消編輯</button>
         </div>
-        <div class="muted" id="tx-help" style="font-size:13px;">有交易紀錄的幣種，持有數量和買入均價會依交易自動計算（平均成本法，買入手續費算進成本、賣出手續費從收入扣除），表格裡不能再手動修改。轉入或空投可記成單價 0 的買入。</div>
+        <div class="muted" id="tx-type-help" style="font-size:13px;"></div>
+        <div class="muted" id="tx-help" style="font-size:13px;">有交易紀錄的幣種，持有數量和買入均價會依交易自動計算（平均成本法，買入手續費算進成本、賣出手續費從收入扣除），表格裡不能再手動修改。</div>
         <div id="tx-summary"></div>
         <div class="tx-filter" id="tx-filter-wrap">篩選：<select id="tx-filter"></select></div>
         <div id="tx-list"></div>
@@ -371,12 +382,32 @@
     }
 
     /* ================= 交易紀錄（平均成本法） ================= */
-    // tx: {id, date:'YYYY-MM-DD', coin, type:'buy'|'sell', qty, price（每單位 TWD）, fee（TWD）, note?}
+    // tx: {id, date:'YYYY-MM-DD', coin, type, qty, price（每單位 TWD）, fee（TWD）, note?}
+    // type：buy 買入、sell 賣出、in 轉入（單價 = 每單位成本）、reward 空投/質押收益（零成本）、
+    //       out 轉出（依均價移除成本，不算損益）、fee 扣幣手續費（移除的成本算已實現損失）
+    // inc：增加持有；price/fee：表單是否需要單價、台幣手續費（不需要的一律存 0）
+    const TX_TYPES = {
+      buy:    {label:'買入',          inc:true,  price:true,  fee:true,  cls:'up'},
+      sell:   {label:'賣出',          inc:false, price:true,  fee:true,  cls:'down'},
+      in:     {label:'轉入',          inc:true,  price:true,  fee:true,  cls:'up'},
+      reward: {label:'空投/質押收益', inc:true,  price:false, fee:false, cls:'up'},
+      out:    {label:'轉出',          inc:false, price:false, fee:false, cls:'down'},
+      fee:    {label:'扣幣手續費',    inc:false, price:false, fee:false, cls:'down'}
+    };
+    const txTypeOf = t => TX_TYPES[t.type] || TX_TYPES.buy;
+    // 交易總額（TWD）：買入/轉入 = 數量×單價+手續費、賣出 = 數量×單價−手續費；其他類型沒有台幣金額
+    function txTotal(t){
+      if(t.type === 'buy' || t.type === 'in') return t.qty * t.price + t.fee;
+      if(t.type === 'sell') return t.qty * t.price - t.fee;
+      return null;
+    }
     function normalizeTx(t){
       if(!t || typeof t !== 'object' || !t.coin || !/^\d{4}-\d{2}-\d{2}$/.test(t.date)) return null;
-      const qty = Number(t.qty), price = Number(t.price), fee = Number(t.fee) || 0;
-      if(!(qty > 0) || !(price >= 0) || !(fee >= 0) || !isFinite(qty) || !isFinite(price)) return null;
-      const tx = {id: t.id ? String(t.id) : newPfId(), date: t.date, coin: String(t.coin), type: t.type === 'sell' ? 'sell' : 'buy', qty, price, fee};
+      const type = TX_TYPES[t.type] ? t.type : 'buy';
+      const tt = TX_TYPES[type];
+      const qty = Number(t.qty), price = tt.price ? Number(t.price) : 0, fee = tt.fee ? (Number(t.fee) || 0) : 0;
+      if(!(qty > 0) || !(price >= 0) || !(fee >= 0) || !isFinite(qty) || !isFinite(price) || !isFinite(fee)) return null;
+      const tx = {id: t.id ? String(t.id) : newPfId(), date: t.date, coin: String(t.coin), type, qty, price, fee};
       if(t.note) tx.note = String(t.note);
       return tx;
     }
@@ -386,11 +417,13 @@
       for(const t of txs){
         const s = by[t.coin] || (by[t.coin] = {qty:0, cost:0, realized:0, count:0, oversell:false});
         s.count++;
-        if(t.type === 'buy'){ s.qty += t.qty; s.cost += t.qty * t.price + t.fee; continue; }
+        if(txTypeOf(t).inc){ s.qty += t.qty; s.cost += t.qty * t.price + t.fee; continue; } // reward 的 price/fee 為 0 → 零成本
         let q = t.qty;
-        if(q > s.qty * (1 + 1e-9)){ s.oversell = true; q = s.qty; } // 賣超過持有：超出部分視為零成本
+        if(q > s.qty * (1 + 1e-9)){ s.oversell = true; q = s.qty; } // 減少超過持有：超出部分視為零成本
         const avg = s.qty > 0 ? s.cost / s.qty : 0;
-        s.realized += t.qty * t.price - t.fee - q * avg;
+        if(t.type === 'sell') s.realized += t.qty * t.price - t.fee - q * avg;
+        else if(t.type === 'fee') s.realized -= q * avg; // 被扣掉的幣，成本直接認列為損失
+        // out（轉出）：成本跟著幣一起移走，不影響損益
         s.cost -= q * avg; s.qty -= q;
         if(s.qty < 1e-12){ s.qty = 0; s.cost = 0; }
       }
@@ -1543,12 +1576,16 @@
 
     /* ================= 交易紀錄 UI ================= */
     let txShowAll = false;
+    let editingTx = null; // 編輯中的交易 {pfId, txId}；null = 新增模式
     const TX_PAGE = 50;
     function renderTxSection(){
       const p = curPf();
       const pfs = p ? [p] : portfolios;
+      // 切換投資組合、或編輯中的交易已不存在（被刪除、匯入覆蓋）：離開編輯模式
+      if(editingTx && !(p && p.id === editingTx.pfId && p.txs.some(t=>t.id === editingTx.txId))) resetTxForm();
       $('tx-form').hidden = !p;
       $('tx-help').hidden = !p;
+      $('tx-type-help').hidden = !p;
       if(!$('tx-date').value) $('tx-date').value = localDateStr();
       // 幣種下拉（只能選目前投資組合裡的幣種）
       const coinSel = $('tx-coin'), prevCoin = coinSel.value;
@@ -1600,16 +1637,17 @@
       $('tx-list').innerHTML = `<div class="sub-title">交易明細</div><div class="table-wrap"><table>
         <thead><tr><th>日期</th>${merged ? '<th>投資組合</th>' : ''}<th>類型</th><th>幣種</th><th>數量</th><th>單價 (TWD)</th><th>手續費</th><th>總額 (TWD)</th>${merged ? '' : '<th></th>'}</tr></thead>
         <tbody>${shown.map(({t, pf})=>{
-          const total = t.type === 'buy' ? t.qty * t.price + t.fee : t.qty * t.price - t.fee;
-          return `<tr data-pf="${esc(pf.id)}" data-tx="${esc(t.id)}">
+          const tt = txTypeOf(t), total = txTotal(t);
+          const priceTxt = !tt.price ? '-' : fmtPrice(t.price, 'zh-TW') === '-' ? '0' : fmtPrice(t.price, 'zh-TW');
+          return `<tr data-pf="${esc(pf.id)}" data-tx="${esc(t.id)}"${editingTx && editingTx.txId === t.id ? ' class="tx-editing"' : ''}>
             <td>${esc(t.date)}</td>${merged ? `<td>${esc(pf.name)}</td>` : ''}
-            <td><b class="${t.type === 'buy' ? 'up' : 'down'}">${t.type === 'buy' ? '買入' : '賣出'}</b>${t.note ? ` <span class="muted">${esc(t.note)}</span>` : ''}</td>
-            <td>${esc(coinSymbol(t.coin))}</td><td>${M(fmtQty(t.qty))}</td><td>${fmtPrice(t.price, 'zh-TW') === '-' ? '0' : fmtPrice(t.price, 'zh-TW')}</td>
-            <td>${t.fee ? M(fmtMoney(t.fee)) : '-'}</td><td>${M(fmtMoney(total, 0))}</td>
-            ${merged ? '' : '<td><button class="btn danger" data-txdel="1">刪除</button></td>'}</tr>`;
+            <td><b class="${tt.cls}">${tt.label}</b>${t.note ? ` <span class="muted">${esc(t.note)}</span>` : ''}</td>
+            <td>${esc(coinSymbol(t.coin))}</td><td>${M(fmtQty(t.qty))}</td><td>${priceTxt}</td>
+            <td>${t.fee ? M(fmtMoney(t.fee)) : '-'}</td><td>${total === null ? '-' : M(fmtMoney(total, 0))}</td>
+            ${merged ? '' : '<td style="white-space:nowrap;"><button class="btn soft" data-txedit="1">編輯</button> <button class="btn danger" data-txdel="1">刪除</button></td>'}</tr>`;
         }).join('')}</tbody></table></div>` +
         (list.length > TX_PAGE ? `<button class="btn soft" data-txmore="1" style="margin-top:6px;">${txShowAll ? '只顯示最近 ' + TX_PAGE + ' 筆' : `顯示全部 ${list.length} 筆`}</button>` : '') +
-        (merged ? '<div class="muted" style="font-size:13px;margin-top:6px;">合併檢視只能查看，新增或刪除交易請切換到個別投資組合。</div>' : '');
+        (merged ? '<div class="muted" style="font-size:13px;margin-top:6px;">合併檢視只能查看，新增、編輯或刪除交易請切換到個別投資組合。</div>' : '');
     }
     function fillTxPrice(){
       const id = $('tx-coin').value;
@@ -1617,37 +1655,116 @@
       if(!pr || !pr.twd){ alert('目前沒有這個幣種的價格，請手動輸入單價。'); return; }
       $('tx-price').value = +pr.twd.toPrecision(10);
     }
-    function addTx(){
+    const TX_TYPE_HELP = {
+      buy:    '單價填每單位台幣價格；手續費會算進成本。',
+      sell:   '賣出收入扣掉手續費，與平均成本的差額計入已實現損益。',
+      in:     '從其他錢包或交易所轉入：單價填這批幣原本的每單位成本（不知道可填 0，視為零成本）。',
+      reward: '空投、質押、挖礦等收益：以零成本加入持有，市值全部反映在未實現損益。',
+      out:    '轉出到不追蹤的錢包、送人等：依目前均價移走對應成本，不計損益。',
+      fee:    '以幣支付的手續費（提領費、Gas 等）：數量減少，被扣掉部分的成本計為已實現損失。'
+    };
+    // 依交易類型顯示/隱藏單價、手續費欄位與說明
+    function updateTxTypeUI(){
+      const type = TX_TYPES[$('tx-type').value] ? $('tx-type').value : 'buy';
+      const tt = TX_TYPES[type];
+      $('tx-price').hidden = !tt.price;
+      $('tx-fillprice').hidden = !tt.price;
+      $('tx-fee').hidden = !tt.fee;
+      $('tx-price').placeholder = type === 'in' ? '每單位成本 (TWD)' : '單價 (TWD)';
+      $('tx-type-help').textContent = TX_TYPE_HELP[type];
+    }
+    function resetTxForm(){
+      editingTx = null;
+      $('tx-qty').value = ''; $('tx-price').value = ''; $('tx-fee').value = ''; $('tx-note').value = '';
+      $('tx-submit').textContent = '新增交易';
+      $('tx-cancel').hidden = true;
+      $('tx-form').classList.remove('editing');
+    }
+    function cancelTxEdit(){
+      resetTxForm();
+      $('tx-date').value = localDateStr();
+      renderTxSection();
+    }
+    function editTx(pfId, txId){
+      const p = curPf();
+      const t = p && p.id === pfId && p.txs.find(x=>x.id === txId);
+      if(!t) return;
+      editingTx = {pfId, txId};
+      $('tx-date').value = t.date;
+      $('tx-type').value = t.type;
+      $('tx-coin').value = t.coin;
+      $('tx-qty').value = t.qty;
+      $('tx-price').value = TX_TYPES[t.type].price ? t.price : '';
+      $('tx-fee').value = t.fee ? t.fee : '';
+      $('tx-note').value = t.note || '';
+      $('tx-submit').textContent = '儲存修改';
+      $('tx-cancel').hidden = false;
+      $('tx-form').classList.add('editing');
+      updateTxTypeUI();
+      renderTxSection(); // 標示編輯中的那一列
+      $('tx-form').scrollIntoView({behavior:'smooth', block:'center'});
+      $('tx-qty').focus({preventScroll:true});
+    }
+    // 新增或儲存編輯（editingTx 不為 null 時是編輯）
+    function submitTx(){
       const p = curPf();
       if(!p) return;
+      const editing = editingTx && editingTx.pfId === p.id ? p.txs.find(x=>x.id === editingTx.txId) : null;
+      if(editingTx && !editing){ alert('找不到要編輯的交易，可能已被刪除。'); cancelTxEdit(); return; }
       const coin = $('tx-coin').value;
       if(!coin){ alert('請先在上方新增幣種，再記錄交易。'); return; }
       const date = $('tx-date').value;
       if(!/^\d{4}-\d{2}-\d{2}$/.test(date)){ alert('請選擇日期'); return; }
+      const type = TX_TYPES[$('tx-type').value] ? $('tx-type').value : 'buy';
+      const tt = TX_TYPES[type];
       const qty = parseFloat($('tx-qty').value);
-      const priceRaw = $('tx-price').value.trim(), feeRaw = $('tx-fee').value.trim();
-      const price = parseFloat(priceRaw), fee = feeRaw === '' ? 0 : parseFloat(feeRaw);
       if(!(qty > 0)){ alert('請輸入大於 0 的數量'); return; }
-      if(priceRaw === '' || !(price >= 0)){ alert('請輸入單價（台幣）；轉入或空投可填 0。'); return; }
-      if(!(fee >= 0)){ alert('手續費不能是負數'); return; }
-      const type = $('tx-type').value === 'sell' ? 'sell' : 'buy';
+      let price = 0, fee = 0;
+      if(tt.price){
+        const priceRaw = $('tx-price').value.trim();
+        price = parseFloat(priceRaw);
+        if(priceRaw === '' || !(price >= 0)){ alert(type === 'in' ? '請輸入每單位成本（台幣）；不知道可填 0。' : '請輸入單價（台幣）。'); return; }
+      }
+      if(tt.fee){
+        const feeRaw = $('tx-fee').value.trim();
+        fee = feeRaw === '' ? 0 : parseFloat(feeRaw);
+        if(!(fee >= 0)){ alert('手續費不能是負數'); return; }
+      }
+      const note = $('tx-note').value.trim();
+      const tx = normalizeTx({id: editing ? editing.id : undefined, date, coin, type, qty, price, fee, note});
+      if(!tx){ alert('交易資料不正確，請檢查數量與金額。'); return; }
       const newTxs = [];
       // 第一次替這個幣記交易：原本手動輸入的持倉可以轉成一筆期初交易，避免數量被歸零
-      if(!isTxCoin(p, coin) && Number(p.holding[coin]) > 0){
+      const coinHasOtherTx = p.txs.some(x=>x.coin === coin && x !== editing);
+      if(!coinHasOtherTx && Number(p.holding[coin]) > 0 && !(editing && editing.coin === coin)){
         const h = Number(p.holding[coin]), c = Number(p.cost[coin]) || 0;
         if(confirm(`「${getCoinDisplayName(coin)}」目前有手動輸入的持有數量 ${fmtQty(h)}${c ? `、買入均價 ${fmtPrice(c, 'zh-TW')} TWD` : ''}。\n` +
                    `改用交易紀錄後，持有數量會完全依交易計算。\n\n按「確定」：把目前持倉轉成一筆「期初持倉」買入（日期 ${date}，排在這筆交易之前）。\n按「取消」：不轉入，只用之後記錄的交易計算。`)){
           newTxs.push(normalizeTx({date, coin, type:'buy', qty:h, price:c, fee:0, note:'期初持倉'}));
         }
       }
-      newTxs.push(normalizeTx({date, coin, type, qty, price, fee}));
-      const trial = sortTxs([...p.txs, ...newTxs]);
-      if(type === 'sell' && calcTxs(trial)[coin].oversell &&
-         !confirm('賣出數量超過當時的持有數量（依日期計算），超出的部分會以零成本計算已實現損益。確定要新增嗎？')) return;
+      // 編輯：在原位置替換（同日順序不變）；期初持倉要排在它前面
+      let trial;
+      if(editing){
+        trial = [];
+        for(const x of p.txs){ if(x === editing) trial.push(...newTxs, tx); else trial.push(x); }
+      }else trial = [...p.txs, ...newTxs, tx];
+      sortTxs(trial);
+      // 這次修改造成新的「減少超過持有」才提醒（編輯買入也可能讓之後的賣出變成超賣）
+      const after = calcTxs(trial), before = txStatsOf(p);
+      const affected = [...new Set([coin, editing && editing.coin].filter(Boolean))];
+      if(affected.some(c=>after[c] && after[c].oversell && !(before[c] && before[c].oversell)) &&
+         !confirm('這樣會讓賣出/轉出/扣幣的數量超過當時的持有數量（依日期計算），超出的部分會以零成本計算。確定要儲存嗎？')) return;
       p.txs = trial;
+      // 編輯時改了幣種、舊幣種已沒有任何交易：清掉由交易算出的數量與均價
+      if(editing && editing.coin !== coin && !p.txs.some(x=>x.coin === editing.coin)){
+        delete p.holding[editing.coin]; delete p.cost[editing.coin];
+      }
       applyTxs(p);
       savePortfolios();
-      $('tx-qty').value = ''; $('tx-price').value = ''; $('tx-fee').value = '';
+      const wasEditing = !!editing;
+      resetTxForm();
+      if(wasEditing) $('tx-date').value = localDateStr();
       renderAll(lastPrices);
       renderTxSection();
       renderAlertForm();
@@ -1657,7 +1774,8 @@
       const p = portfolios.find(x=>x.id === pfId);
       const t = p && p.txs.find(x=>x.id === txId);
       if(!t) return;
-      if(!confirm(`確定刪除這筆交易？\n${t.date} ${t.type === 'buy' ? '買入' : '賣出'} ${fmtQty(t.qty)} ${coinSymbol(t.coin)} @ ${t.price} TWD`)) return;
+      const tt = txTypeOf(t);
+      if(!confirm(`確定刪除這筆交易？\n${t.date} ${tt.label} ${fmtQty(t.qty)} ${coinSymbol(t.coin)}${tt.price ? ` @ ${t.price} TWD` : ''}`)) return;
       p.txs = p.txs.filter(x=>x !== t);
       // 這個幣種的交易全刪光了：數量與均價也一起清掉（原本就是由交易算出來的）
       if(!p.txs.some(x=>x.coin === t.coin)){ delete p.holding[t.coin]; delete p.cost[t.coin]; }
@@ -1698,8 +1816,8 @@
       }else if(kind === 'txs'){
         const rows = [['投資組合','日期','類型','幣種','代號','CoinGecko ID','數量','單價 (TWD)','手續費 (TWD)','總額 (TWD)','備註']];
         for(const p of portfolios) for(const t of p.txs){
-          rows.push([p.name, t.date, t.type === 'buy' ? '買入' : '賣出', coinName(t.coin), coinSymbol(t.coin), t.coin, r8(t.qty), r8(t.price), r2(t.fee),
-            r2(t.type === 'buy' ? t.qty * t.price + t.fee : t.qty * t.price - t.fee), t.note || '']);
+          rows.push([p.name, t.date, txTypeOf(t).label, coinName(t.coin), coinSymbol(t.coin), t.coin, r8(t.qty),
+            txTypeOf(t).price ? r8(t.price) : null, r2(t.fee), r2(txTotal(t)), t.note || '']);
         }
         if(rows.length === 1){ alert('目前沒有任何交易紀錄。'); return; }
         downloadCSV(`crypto_transactions_${d}.csv`, rows);
@@ -2014,8 +2132,14 @@
       $('sort-select').addEventListener('change', e=>{ const [k, d] = e.target.value.split(':'); setSort(k, d); });
       $('contrib-amt').addEventListener('input', ()=>renderContrib());
       $('tx-filter').addEventListener('change', ()=>{ txShowAll = false; renderTxSection(); });
+      $('tx-type').addEventListener('change', updateTxTypeUI);
+      updateTxTypeUI();
+      $('tx-note').addEventListener('keydown', e=>{ if(e.key === 'Enter'){ e.preventDefault(); submitTx(); } });
+      document.addEventListener('keydown', e=>{ if(e.key === 'Escape' && editingTx) cancelTxEdit(); });
       $('tx-list').addEventListener('click', e=>{
         if(e.target.closest('[data-txmore]')){ txShowAll = !txShowAll; renderTxSection(); return; }
+        const ed = e.target.closest('[data-txedit]');
+        if(ed){ const tr = ed.closest('tr'); editTx(tr.dataset.pf, tr.dataset.tx); return; }
         const b = e.target.closest('[data-txdel]');
         if(b){ const tr = b.closest('tr'); deleteTx(tr.dataset.pf, tr.dataset.tx); }
       });
