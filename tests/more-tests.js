@@ -289,4 +289,184 @@ module.exports = ({test, section, run, eq, near, ok, setPortfolio})=>{
     const x = run(`normalizeDcaPlan({pfId:'a', coin:'b', amount:'100', day:40, feePct:-1, lastDone:'bad'})`);
     eq([x.amount, x.day, x.feePct, x.lastDone, x.active], [100, 28, 0, '', true]);
   });
+  section('收益計價、兌換、定期定額補記');
+  test('收益：零成本 vs 取得市價，不算進現金流，年度收益所得', ()=>{
+    const r = run(`(()=>{
+      const txs = [normalizeTx({id:'r1', date:'2024-03-01', coin:'eth', type:'reward', qty:2, fmv:1000}),
+                   normalizeTx({id:'r2', date:'2024-04-01', coin:'eth', type:'reward', qty:1}),
+                   normalizeTx({id:'s1', date:'2024-05-01', coin:'eth', type:'sell', qty:3, price:1500, fee:0})];
+      const z = calcTxs(txs, 'avg', 'zero').eth, m = calcTxs(txs, 'avg', 'market').eth;
+      return {fmv: txs[0].fmv, noFmv: 'fmv' in txs[1], zr: z.realized, mr: m.realized, flows: z.flows.length,
+              inc: z.years['2024'].income, rw: z.rewards.map(x=>x.value), bad: 'fmv' in normalizeTx({date:'2024-01-01', coin:'x', type:'buy', qty:1, price:1, fmv:5})};
+    })()`);
+    eq([r.fmv, r.noFmv, r.zr, r.mr, r.flows, r.inc, r.rw, r.bad], [1000, false, 4500, 2500, 1, 2000, [2000, null], false]);
+  });
+  test('報稅輔助：收益所得依所在地加總，缺市價另計', ()=>{
+    const r = run(`(()=>{
+      const pf = {name:'p', region:'overseas'};
+      const stats = calcTxs([normalizeTx({date:'2024-03-01', coin:'eth', type:'reward', qty:2, fmv:1000}),
+                             normalizeTx({date:'2024-04-01', coin:'eth', type:'reward', qty:1})]);
+      const rep = taxYearReport([{pf, stats}], '2024');
+      return [rep.sum.overseas.income, rep.sum.overseas.rewards, rep.sum.overseas.noValue, rep.rewards.length, taxYears([{pf, stats}])];
+    })()`);
+    eq(r, [2000, 2, 1, 2, ['2024']]);
+  });
+  test('收益成本設定 setRewardBasis 與備份', ()=>{
+    eq(run(`setRewardBasis('bad')`), 'zero');
+    eq(run(`setRewardBasis('market')`), 'market');
+    eq(run(`buildBackup().settings.reward_basis`), 'market');
+    eq(run(`newTxStat().rb`), 'market');
+    run(`setRewardBasis('zero')`);
+  });
+  test('兌換：link 會保留', ()=>{
+    eq(run(`normalizeTx({date:'2024-01-01', coin:'x', type:'sell', qty:1, price:1, fee:0, link:'L1'}).link`), 'L1');
+  });
+  test('定期定額漏掉的月份', ()=>{
+    const P = `{active:true, amount:100, day:5, start:'2024-01-03', lastDone:''}`;
+    eq(run(`dcaMissed(${P}, '2024-04-10')`), ['2024-01-05', '2024-02-05', '2024-03-05']);
+    eq(run(`dcaMissed(Object.assign(${P}, {lastDone:'2024-02'}), '2024-04-10')`), ['2024-03-05']);
+    eq(run(`dcaMissed(Object.assign(${P}, {start:'2024-01-06'}), '2024-03-01')`), ['2024-02-05'], '開始日之後才算');
+    eq(run(`dcaMissed(Object.assign(${P}, {lastDone:'2024-03'}), '2024-04-10')`), []);
+    eq(run(`dcaMissed(Object.assign(${P}, {active:false}), '2024-04-10')`), []);
+    eq(run(`dcaMissed(Object.assign(${P}, {start:'2010-01-01'}), '2024-04-10').length`), 36, '最多 36 個月');
+  });
+  section('通用 CSV 匯入與多鏈錢包');
+  test('自訂欄位 CSV：猜欄位、類型、總額換單價、手續費、台幣', ()=>{
+    const r = run(`(()=>{
+      const rows = parseCSV('日期,類型,幣種,數量,成交金額,手續費\\n2024/1/2 3:04,買入,btc,0.5,"1,000,000",50\\n2024-01-03,賣出,BTC,0.1,250000,10\\n2024-01-04,入金,TWD,100,100,0\\n2024-01-05,利息,ETH,0.01,,\\n2024-01-06,其他,ETH,1,1,0\\n2024-01-02 03:04,買入,btc,0.5,1000000,50\\n2024/1/2 3:04,買入,btc,0.5,"1,000,000",50\\n');
+      const h = rows[genericHeaderRow(rows)], m = guessGenericMap(h);
+      const res = parseGenericCsv(h, rows.slice(1), m);
+      return {m, n: res.recs.length, a: res.recs[0], sides: res.recs.map(x=>x.side), fiat: res.sk.fiat, other: res.otherTypes, srcDiff: res.recs[0].src !== res.recs[4].src};
+    })()`);
+    eq([r.m.date, r.m.side, r.m.sym, r.m.qty, r.m.total, r.m.fee, r.m.cur], ['日期', '類型', '幣種', '數量', '成交金額', '手續費', 'USD']);
+    eq(r.n, 5); eq(r.sides, ['buy', 'sell', 'reward', 'buy', 'buy']);
+    eq([r.a.time, r.a.sym, r.a.qty, r.a.priceUsd, r.a.feeUsd, r.a.twd], ['2024-01-02 03:04:00', 'BTC', 0.5, 2000000, 50, false]);
+    eq(r.fiat, 1); eq(r.other, {'其他': 1}); ok(r.srcDiff, '完全相同的列也要分開');
+  });
+  test('自訂欄位 CSV：交易對、固定類型、以幣計手續費、Unix 時間、台幣', ()=>{
+    const r = run(`(()=>{
+      const h = ['ts', 'pair', 'amount', 'price', 'fee'];
+      const res = parseGenericCsv(h, [['1704067200', 'ETH/USDT', '2', '2000', '0.01']], {date:'ts', pair:'pair', qty:'amount', price:'price', fee:'fee', sideFixed:'buy', feeIn:'base', cur:'TWD'});
+      return res.recs[0];
+    })()`);
+    eq([r.sym, r.side, r.priceUsd, r.feeUsd, r.twd, r.date.length], ['ETH', 'buy', 2000, 20, true, 10]);
+    let msg = ''; try{ run(`parseGenericCsv(['a'], [], {})`); }catch(e){ msg = e.message; }
+    ok(/日期/.test(msg));
+  });
+  test('格式不明的檔案標記 unknown', ()=>{
+    let e = null; try{ run(`parseOkxCsv('x.csv', 'a,b,c\\n1,2,3')`); }catch(x){ e = x; }
+    ok(e && e.unknown);
+  });
+  test('EVM 批次查詢與解析、TRON', ()=>{
+    const r = run(`(()=>{
+      const addr = '0xde0B295669a9FD93d5F28D9Ec85E40f4cb697BAe';
+      const b = evmBalanceBatch(addr, WALLET_CHAINS.bsc.tokens);
+      const res = [{id:0, result:'0xde0b6b3a7640000'}, {id:1, result:'0x' + (5n * 10n**18n).toString(16)}, {id:2, error:{message:'x'}}];
+      return {data: b[1].params[0].data, n: b.length, out: parseEvmBatch(res, 'bsc', WALLET_CHAINS.bsc.tokens), bad: parseEvmBatch([{id:0, error:{}}], 'bsc', []),
+              tron: parseTronAccount({data:[{balance: 2500000, trc20:[{TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t: '12345678'}]}]}, WALLET_CHAINS.tron.tokens),
+              tron0: parseTronAccount({data:[]}, WALLET_CHAINS.tron.tokens), evmOk: walletAddrOk('evm', addr), trOk: walletAddrOk('tron', 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t'),
+              tok: normalizeToken({addr, coin:'chainlink', dec:'18'}), tokBad: normalizeToken({addr:'0x1', coin:'x', dec:18}), u6: hexToUnits('0xf4240', 6)};
+    })()`);
+    eq(r.data, '0x70a08231000000000000000000000000de0b295669a9fd93d5f28d9ec85e40f4cb697bae'); eq(r.n, 3);
+    eq(r.out, {binancecoin: 1, tether: 5}); eq(r.bad, null);
+    eq(r.tron, {tron: 2.5, tether: 12.345678}); eq(r.tron0, {tron: 0});
+    ok(r.evmOk && r.trOk); eq(r.tok, {addr: '0xde0B295669a9FD93d5F28D9Ec85E40f4cb697BAe', coin: 'chainlink', dec: 18, sym: ''}); eq(r.tokBad, null); eq(r.u6, 1);
+  });
+  test('錢包正規化保留自訂代幣（只限 EVM）', ()=>{
+    const r = run(`[normalizeWallet({chain:'arb', addr:'0xde0B295669a9FD93d5F28D9Ec85E40f4cb697BAe', tokens:[{addr:'0xde0B295669a9FD93d5F28D9Ec85E40f4cb697BAe', coin:'x', dec:6}, {addr:'bad'}]}).tokens.length,
+                    'tokens' in normalizeWallet({chain:'btc', addr:'1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa', tokens:[{addr:'0xde0B295669a9FD93d5F28D9Ec85E40f4cb697BAe', coin:'x', dec:6}]})]`);
+    eq(r, [1, false]);
+  });
+  section('Cloudflare Worker');
+  const W = () => import(require('url').pathToFileURL(require('path').join(__dirname, '..', 'worker', 'crypto-pie-worker.mjs')).href);
+  const T0 = Date.UTC(2024, 5, 10, 1, 0, 0); // 台灣 2024-06-10 09:00
+  const baseCfg = () => ({holdings: {bitcoin: 1, ethereum: 10}, symbols: {bitcoin: 'BTC', ethereum: 'ETH'}, tz: 480, alertsPush: true,
+    cost: {total: 2000000, complete: true}, alerts: [], dca: [], pfs: [], daily: {on: false, hour: 21}});
+  const wpx = {bitcoin: {usd: 60000, twd: 1950000, chg24: 5}, ethereum: {usd: 3000, twd: 97500, chg24: -10}};
+  test('Worker：價格、總資產、漲跌提醒與重新啟用', async ()=>{
+    const w = await W();
+    const cfg = baseCfg();
+    cfg.alerts = [{id: 'a1', kind: 'total', op: 'above', cur: 'TWD', value: 2900000, desc: '總資產 ≥ 290 萬'},
+                  {id: 'a2', kind: 'coin', coin: 'bitcoin', op: 'below', cur: 'USD', value: 50000, desc: 'BTC ≤ 5 萬'},
+                  {id: 'a3', kind: 'chg', coin: 'ethereum', op: 'down', value: 8, desc: 'ETH 跌 8%'},
+                  {id: 'a4', kind: 'chg', coin: null, op: 'abs', value: 50, desc: '總資產 50%'}];
+    const r1 = w.evaluate(cfg, wpx, {}, T0);
+    eq(Object.keys(r1.state.fired).sort(), ['a1', 'a3']); eq(r1.messages.length, 2);
+    ok(/總資產 ≥ 290 萬/.test(r1.messages[0]) && /NT\$ 2,925,000/.test(r1.messages[0]));
+    const r2 = w.evaluate(cfg, wpx, r1.state, T0 + 3600e3);
+    eq(r2.messages.length, 0, '觸發後不重複');
+    const r3 = w.evaluate(cfg, wpx, r1.state, T0 + 25 * 3600e3);
+    eq(r3.messages.length, 1, '漲跌提醒 24 小時後重新啟用'); ok(/ETH 跌 8%/.test(r3.messages[0]));
+    cfg.alerts[0].armedAt = T0 + 1000;
+    eq(w.evaluate(cfg, wpx, r1.state, T0 + 3600e3).messages.length, 1, '網頁重新啟用（armedAt）後可再觸發');
+    cfg.alerts = [];
+    eq(w.evaluate(cfg, wpx, r1.state, T0).state.fired, {}, '刪除的提醒清掉');
+    const t = w.totals({bitcoin: 1, x: 1}, wpx); eq([t.complete, t.chg24], [false, null]);
+  });
+  test('Worker：偏離提醒、定期定額、每日摘要', async ()=>{
+    const w = await W();
+    const cfg = baseCfg();
+    cfg.pfs = [{id: 'p', hold: {bitcoin: 1, ethereum: 10}, target: {bitcoin: 50, ethereum: 50}}];
+    cfg.alerts = [{id: 'd', kind: 'drift', pf: 'p', value: 10, desc: '偏離'}];
+    cfg.dca = [{id: 'x', coin: 'bitcoin', amount: 1000, day: 5, active: true, lastDone: '2024-05', desc: '每月 5 號買 BTC'},
+               {id: 'y', coin: 'bitcoin', amount: 1000, day: 15, active: true, lastDone: '2024-05'}];
+    cfg.daily = {on: true, hour: 9};
+    const r = w.evaluate(cfg, wpx, {}, T0);
+    near(r.state.fired.d.value, 1950000 / 2925000 * 100 - 50, 1e-9); ok(['bitcoin', 'ethereum'].includes(r.state.fired.d.hitCoin), '兩個幣偏離相同');
+    eq(r.state.dca, {x: '2024-06'}); eq(r.state.dailyLast, '2024-06-10');
+    eq(r.messages.length, 3); ok(/每月 5 號買 BTC/.test(r.messages[1])); ok(/資產摘要/.test(r.messages[2]) && /未實現損益：\+925,000/.test(r.messages[2]));
+    const again = w.evaluate(cfg, wpx, r.state, T0 + 600e3);
+    eq(again.messages.length, 0, '同月、同日不重複');
+    eq(w.evaluate({...cfg, daily: {on: true, hour: 21}, alerts: [], dca: []}, wpx, {}, T0).messages.length, 0, '還沒到摘要時間');
+    eq(w.driftOf({hold: {bitcoin: 1}, target: {bitcoin: 60}}, wpx), null, '目標沒有 100% 不檢查');
+    eq(w.localParts(Date.UTC(2024, 0, 31, 17), 480), {date: '2024-02-01', ym: '2024-02', hour: 1});
+  });
+  test('Worker：設定清理與網頁送出的設定', async ()=>{
+    const w = await W();
+    const c = w.sanitizeConfig({alerts: [{id: 'a', kind: 'evil'}, {id: 'b', kind: 'coin', coin: 'bitcoin', value: '5', extra: 1}],
+      holdings: {bitcoin: '1.5', 'bad key!': 2}, push: {tgToken: 'T'}, tz: 99999});
+    eq(c.alerts.length, 1); eq(c.alerts[0].value, 5); ok(!('extra' in c.alerts[0]));
+    eq(c.holdings, {bitcoin: 1.5}); eq(c.tz, 840); eq(c.push.tgToken, 'T');
+    let msg = ''; try{ w.sanitizeConfig(null); }catch(e){ msg = e.message; } ok(msg);
+    eq(w.priceIds({holdings: {b: 1, z: 0}, alerts: [{coin: 'a'}], pfs: [{hold: {c: 1}}]}), ['a', 'b', 'c']);
+    // 網頁端組出的設定能通過 Worker 的檢查
+    setPortfolio({id: 'p1', name: 'P', cryptos: ['bitcoin'], holding: {bitcoin: 2}, cost: {bitcoin: 100}, target: {bitcoin: 100}, txs: []});
+    run(`priceAlerts = [{id:'z', kind:'drift', pf:'p1', coin:null, op:'above', cur:'%', value:5, active:true, armedAt: 7}]`);
+    const pc = w.sanitizeConfig(JSON.parse(run(`JSON.stringify(buildWorkerConfig())`)));
+    eq(pc.holdings, {bitcoin: 2}); eq(pc.pfs[0].target, {bitcoin: 100}); eq(pc.alerts[0].armedAt, 7); eq(pc.cost, {total: 200, complete: true});
+    run(`priceAlerts = []`);
+  });
+  test('Worker：HTTP 端點、密鑰、代理白名單與排程', async ()=>{
+    const w = await W();
+    const kv = new Map();
+    const env = {CP_SECRET: 's'.repeat(20), ALLOW_ORIGIN: 'https://x.github.io',
+      CP_KV: {get: async (k, t)=>kv.has(k) ? (t === 'json' ? JSON.parse(kv.get(k)) : kv.get(k)) : null, put: async (k, v)=>{ kv.set(k, v); }}};
+    const auth = {authorization: 'Bearer ' + 's'.repeat(20)};
+    const call = (path, init = {}) => w.default.fetch(new Request('https://w.dev' + path, init), env);
+    eq((await call('/state')).status, 401);
+    eq((await call('/state', {headers: {authorization: 'Bearer wrong'}})).status, 401);
+    eq((await call('/?url=https://evil.com/x')).status, 400);
+    const pre = await call('/', {method: 'OPTIONS'}); eq(pre.headers.get('access-control-allow-origin'), 'https://x.github.io');
+    const cfg = {...baseCfg(), alerts: [{id: 'a', kind: 'coin', coin: 'bitcoin', op: 'above', cur: 'USD', value: 1, desc: 'BTC'}], push: {tgToken: '1:abc', tgChat: '5'}};
+    const r = await call('/config', {method: 'POST', headers: {...auth, 'content-type': 'application/json'}, body: JSON.stringify(cfg)});
+    eq((await r.json()).alerts, 1);
+    const realFetch = globalThis.fetch, sent = [];
+    globalThis.fetch = async (url, init)=>{
+      if(String(url).includes('coingecko')) return new Response(JSON.stringify({bitcoin: {usd: 60000, twd: 1950000, usd_24h_change: 1}, ethereum: {usd: 3000, twd: 97500, usd_24h_change: 2}}));
+      sent.push([String(url), init && init.body]); return new Response('{"ok":true}');
+    };
+    try{
+      const res = await w.runCheck(env, T0);
+      eq([res.sent, res.priced, res.error], [1, 2, '']);
+      ok(sent.length === 1 && sent[0][0].includes('api.telegram.org/bot1:abc') && JSON.parse(sent[0][1]).chat_id === '5');
+      const st = await (await call('/state', {headers: auth})).json();
+      eq(st.fired.a.value, 60000); eq(st.lastRun, T0);
+      const before = kv.get('state');
+      await w.runCheck(env, T0 + 300e3);
+      eq(kv.get('state'), before, '沒有變化時不寫 KV');
+      globalThis.fetch = async ()=>new Response('x', {status: 429});
+      eq((await w.runCheck(env, T0 + 600e3)).error, 'CoinGecko HTTP 429');
+      eq(JSON.parse(kv.get('state')).lastError, 'CoinGecko HTTP 429');
+    }finally{ globalThis.fetch = realFetch; }
+  });
 };

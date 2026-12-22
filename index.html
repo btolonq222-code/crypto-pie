@@ -21,7 +21,7 @@
   </script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3"></script>
   <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-datalabels@2.2.0"></script>
-  <link rel="stylesheet" href="app.css?v=4">
+  <link rel="stylesheet" href="app.css?v=5">
 </head>
 <body>
   <div class="container">
@@ -157,12 +157,14 @@
         <div class="alert-form tx-form" id="tx-form">
           <input type="date" id="tx-date" aria-label="交易日期">
           <select id="tx-type" aria-label="交易類型">
-            <option value="buy">買入</option><option value="sell">賣出</option>
+            <option value="buy">買入</option><option value="sell">賣出</option><option value="swap">兌換（幣換幣）</option>
             <option value="in">轉入</option><option value="reward">空投/質押收益</option>
             <option value="out">轉出</option><option value="fee">扣幣手續費</option>
           </select>
           <select id="tx-coin" aria-label="幣種"></select>
           <input type="number" id="tx-qty" min="0" step="any" placeholder="數量" aria-label="數量">
+          <select id="tx-coin2" aria-label="換成的幣種" hidden></select>
+          <input type="number" id="tx-qty2" min="0" step="any" placeholder="換得數量" aria-label="換得數量" hidden>
           <input type="number" id="tx-price" min="0" step="any" placeholder="單價 (TWD)" aria-label="單價（台幣）">
           <button class="btn soft" id="tx-fillprice" onclick="fillTxPrice()" title="帶入這個日期的台幣市價（今天用即時價格，過去的日子用當天收盤價）">帶入市價</button>
           <input type="number" id="tx-fee" min="0" step="any" placeholder="手續費 (TWD，可空白)" aria-label="手續費（台幣）">
@@ -176,12 +178,15 @@
         <div class="muted" id="tx-help" style="font-size:13px;">有交易紀錄的幣種，持有數量和買入均價會依交易自動計算（買入手續費算進成本、賣出手續費從收入扣除），表格裡不能再手動修改。</div>
         <div class="tx-filter"><label for="cost-method">成本計算方式：</label><select id="cost-method" onchange="changeCostMethod(this.value)">
           <option value="avg">平均成本法</option><option value="fifo">先進先出（FIFO）</option></select>
+          <label for="reward-basis">收益成本：</label><select id="reward-basis" onchange="changeRewardBasis(this.value)">
+          <option value="zero">零成本</option><option value="market">取得當天市價</option></select>
           <span class="muted" style="font-size:13px;">所有投資組合一起套用；年度報表會同時列出另一種方法的結果比較。</span></div>
         <div id="tx-import-bar">
           <button class="btn soft" onclick="$('tx-import-file').click()">匯入交易所紀錄</button>
           <input type="file" id="tx-import-file" accept=".csv,.zip" multiple hidden>
           <button class="btn soft" id="tx-import-undo" onclick="undoLastImport()" hidden></button>
           <button class="btn soft" id="tx-value-ins" onclick="valueZeroCostIns()" hidden title="用轉入當天的市價當成本"></button>
+          <button class="btn soft" id="tx-value-rewards" onclick="valueRewards()" hidden title="記下收益取得當天的市價（報稅輔助的收益所得、收益成本選「市價」時使用）"></button>
           <span class="muted" style="font-size:13px;">支援 OKX 的「委託紀錄 Order History」、「交易帳單 Trading History」（zip / CSV）、MAX 提領紀錄，以及 Binance 的「成交紀錄 Trade History」、「帳戶明細 Transaction History」（含理財利息、質押收益），可一次選多個檔案。</span>
         </div>
         <div id="tx-import-panel" hidden></div>
@@ -289,9 +294,11 @@
     <div class="section">
       <h4>鏈上錢包地址</h4>
       <div class="section-box">
-        <div class="muted" style="font-size:13px;">輸入公開地址（不需要私鑰），用公開 API 查詢餘額：BTC 用 mempool.space，ETH、SOL 用 PublicNode。只查原生幣（不含 ERC-20 等代幣）。地址會送到這些服務查詢。</div>
+        <div class="muted" style="font-size:13px;">輸入公開地址（不需要私鑰），用公開 API 查詢餘額：BTC 用 mempool.space，EVM 鏈與 Solana 用 PublicNode，TRON 用 TronGrid。EVM 鏈與 TRON 會一併查 USDT、USDC；其他 ERC-20 代幣可以在地址旁按「新增代幣」。地址會送到這些服務查詢。</div>
         <div class="alert-form" style="margin-top:6px;">
-          <select id="wallet-chain" aria-label="鏈"><option value="btc">Bitcoin (BTC)</option><option value="eth">Ethereum (ETH)</option><option value="sol">Solana (SOL)</option></select>
+          <select id="wallet-chain" aria-label="鏈"><option value="btc">Bitcoin (BTC)</option><option value="eth">Ethereum (ETH)</option>
+            <option value="evm">所有 EVM 鏈（ETH、Arbitrum、Base、BSC、Polygon）</option><option value="arb">Arbitrum One</option><option value="base">Base</option>
+            <option value="bsc">BNB Smart Chain (BNB)</option><option value="polygon">Polygon (POL)</option><option value="sol">Solana (SOL)</option><option value="tron">TRON (TRX)</option></select>
           <input type="text" id="wallet-addr" placeholder="錢包地址" spellcheck="false" autocomplete="off" style="width:300px;" aria-label="錢包地址">
           <input type="text" id="wallet-label" maxlength="30" placeholder="名稱（例如 冷錢包）" style="width:140px;" aria-label="錢包名稱">
           <label>歸入 <select id="wallet-pf" class="acct-pf"></select></label>
@@ -365,6 +372,20 @@
           <button class="btn soft" onclick="testPush()">傳送測試訊息</button>
         </div>
         <div id="push-status" class="muted" style="font-size:13px;" role="status" aria-live="polite"></div>
+      </div>
+    </div>
+    <div class="section">
+      <h4>背景提醒（Cloudflare Worker）</h4>
+      <div class="section-box">
+        <div class="muted" style="font-size:13px;">網頁關掉時也想收到提醒：在 Cloudflare 免費部署專案裡的 <code>worker/crypto-pie-worker.mjs</code>（步驟見 README），把網址和密鑰填在這裡。網頁會把提醒、持有數量、定期定額和上面的推播設定（含 Telegram／Discord 金鑰）送到你自己的 Worker，Worker 每 5 分鐘檢查一次並推播。同步成功後網頁不再自己推播，避免重複。同一個 Worker 也可以當 Binance 的代理伺服器。</div>
+        <div class="alert-form" style="margin-top:6px;">
+          <input type="url" id="worker-url" placeholder="Worker 網址（https://…workers.dev）" spellcheck="false" autocomplete="off" style="width:280px;" aria-label="Worker 網址">
+          <input type="password" id="worker-secret" placeholder="密鑰（CP_SECRET）" autocomplete="off" aria-label="Worker 密鑰">
+          <button class="btn" onclick="saveWorkerCfg()">儲存並同步</button>
+          <button class="btn soft" onclick="testWorker()">立即檢查並測試推播</button>
+          <button class="btn soft" onclick="useWorkerAsProxy()">設為交易所代理</button>
+        </div>
+        <div id="worker-status" class="muted" style="font-size:13px;" role="status" aria-live="polite"></div>
       </div>
     </div>
     </div>
@@ -492,7 +513,11 @@
     })();
     // 讀完 IndexedDB 再依序載入 calc.js（計算核心）與 app.js（主程式）；
     // 資料已經搬進 IndexedDB 卻打不開時，停下來提示，不要用空資料啟動
-    const APP_VER = '4'; // 改了 calc.js / app.js / app.css 時一起調高，避免瀏覽器快取到舊檔
+    const APP_VER = '6'; // 改了任何 .js / app.css 時一起調高，避免瀏覽器快取到舊檔
+    // 依序載入：calc.js（計算核心）→ app.js（主程式）→ 各功能檔；全部載入後才啟動 initApp
+    const APP_FILES = ['calc.js', 'app.js', 'import.js', 'tx-tools.js', 'analysis.js'];
+    // 可選：載入失敗（網路或防毒軟體誤判攔截）時照常啟動，只有帳戶同步不能用
+    const OPTIONAL_FILES = ['accounts.js'];
     function showFatal(html){
       const box = document.createElement('div');
       box.setAttribute('role', 'alertdialog');
@@ -510,7 +535,11 @@
         document.body.appendChild(s);
       });
     }
-    STORE.init().then(() => loadScript('calc.js').then(() => loadScript('app.js')).catch(e => {
+    STORE.init().then(() => APP_FILES.reduce((p, f) => p.then(() => loadScript(f)), Promise.resolve())
+      .then(() => Promise.all(OPTIONAL_FILES.map(f => loadScript(f).catch(e => console.warn('可選檔案載入失敗', f, e)))))
+      .then(() => {
+      if(document.readyState === 'complete') initApp(); else window.addEventListener('load', initApp);
+    }).catch(e => {
       console.error(e);
       showFatal('<b>程式檔案載入失敗</b><br>' + e.message + '。請確認網路連線後重新整理。');
     }), e => {

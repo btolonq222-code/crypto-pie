@@ -1,0 +1,265 @@
+// 加密貨幣資產配置圓餅圖：Cloudflare Worker（背景提醒 + 交易所 API 代理）
+//
+// 功能
+//  1. GET/POST /?url=<Binance 或 OKX 的 API 網址>：代理交易所 API（Binance 擋瀏覽器直接呼叫）
+//  2. POST /config：網頁送來提醒、持有數量、定期定額與推播設定（需要密鑰）
+//     GET  /state ：網頁讀回 Worker 觸發過的提醒（需要密鑰）
+//     POST /run   ：立刻檢查一次（需要密鑰，測試用）
+//     POST /test  ：用 Worker 送一則測試推播（需要密鑰）
+//  3. 排程（cron，預設每 5 分鐘）：抓 CoinGecko 價格，檢查提醒、定期定額到期、每日摘要，送 Telegram／Discord
+//
+// 綁定（wrangler.toml 或 Cloudflare 後台設定）
+//  CP_KV：KV 命名空間；CP_SECRET：密鑰（secret）；ALLOW_ORIGIN：允許的網頁來源，例如 https://你的帳號.github.io
+//
+// 免費方案的 KV 每天可寫 1000 次：狀態只在有變化時寫入（最多每小時記一次「最後檢查時間」）。
+
+const PROXY_HEADERS = ['x-mbx-apikey', 'ok-access-key', 'ok-access-sign', 'ok-access-timestamp', 'ok-access-passphrase', 'content-type'];
+const PROXY_RE = /^https:\/\/(api\.binance\.com|www\.okx\.com)\//;
+export const CHG_REARM = 24 * 60 * 60 * 1000; // 漲跌幅提醒觸發 24 小時後重新啟用（和網頁一致）
+const LAST_RUN_GAP = 60 * 60 * 1000;
+const MAX_EVENTS = 30;
+
+/* ---------------- 純函式（測試用 export） ---------------- */
+
+// 使用者時區的日期與小時；tz 是和 UTC 相差的分鐘數（台灣 480）
+export function localParts(now, tz = 480){
+  const d = new Date(now + tz * 60000);
+  return {date: d.toISOString().slice(0, 10), ym: d.toISOString().slice(0, 7), hour: d.getUTCHours()};
+}
+export function dcaDayOf(plan, ym){ return `${ym}-${String(Math.min(28, Math.max(1, Math.round(Number(plan.day) || 1)))).padStart(2, '0')}`; }
+// 和網頁 calc.js 的 dcaDue 相同：本月扣款日已到、本月還沒處理時回傳扣款日
+export function dcaDue(plan, today){
+  if(!plan || !plan.active || !(plan.amount > 0)) return null;
+  const ym = today.slice(0, 7), due = dcaDayOf(plan, ym);
+  if((plan.lastDone || '') >= ym || today < due || (plan.start && due < plan.start)) return null;
+  return due;
+}
+// 所有投資組合合計：需要每個持有的幣都有價格（complete）；chg24 需要每個幣都有 24h 漲跌
+export function totals(holdings, prices){
+  let usd = 0, twd = 0, prev = 0, complete = true, chgOk = true;
+  for(const [id, q] of Object.entries(holdings || {})){
+    if(!(q > 0)) continue;
+    const p = prices[id];
+    if(!p || !(p.usd > 0) || !(p.twd > 0)){ complete = false; continue; }
+    usd += q * p.usd; twd += q * p.twd;
+    if(typeof p.chg24 === 'number' && p.chg24 > -100) prev += q * p.usd / (1 + p.chg24 / 100); else chgOk = false;
+  }
+  return {usd, twd, complete, chg24: complete && chgOk && prev > 0 ? (usd / prev - 1) * 100 : null};
+}
+// 投資組合偏離目標最多的幣（百分點）；需要目標合計 100、持有的幣都有價格
+export function driftOf(pf, prices){
+  if(!pf) return null;
+  const tsum = Object.values(pf.target || {}).reduce((t, v)=>t + (Number(v) || 0), 0);
+  if(Math.abs(tsum - 100) > 0.01) return null;
+  const ids = new Set([...Object.keys(pf.hold || {}), ...Object.keys(pf.target || {})]);
+  const val = {};
+  let tot = 0;
+  for(const id of ids){
+    const q = Number((pf.hold || {})[id]) || 0;
+    if(q > 0){
+      const p = prices[id];
+      if(!p || !(p.twd > 0)) return null;
+      val[id] = q * p.twd; tot += val[id];
+    }else val[id] = 0;
+  }
+  if(!(tot > 0)) return null;
+  let best = null;
+  for(const id of ids){
+    const dev = Math.abs(val[id] / tot * 100 - (Number((pf.target || {})[id]) || 0));
+    if(!best || dev > best.dev) best = {dev, id};
+  }
+  return best;
+}
+const fmt = (v, d = 2) => Number(v).toLocaleString('en-US', {maximumFractionDigits: d});
+const fmtPct = v => (v > 0 ? '+' : '') + v.toFixed(2) + '%';
+const symOf = (cfg, id) => (cfg.symbols && cfg.symbols[id]) || String(id || '').toUpperCase();
+const ALERT_TITLE = {drift: '配置提醒', chg: '漲跌提醒', total: '價格提醒', coin: '價格提醒'};
+
+// 檢查一次：回傳 {messages, state}（state 是新的物件，不改動傳入的）
+export function evaluate(cfg, prices, oldState, now){
+  const state = JSON.parse(JSON.stringify(oldState || {}));
+  state.fired = state.fired || {}; state.dca = state.dca || {}; state.events = state.events || [];
+  const messages = [];
+  const tot = totals(cfg.holdings, prices);
+  const alertIds = new Set();
+  for(const a of cfg.alerts || []){
+    alertIds.add(a.id);
+    const f = state.fired[a.id];
+    // 已經在這次啟用之後觸發過：不再檢查（漲跌幅提醒 24 小時後重新啟用）
+    if(f && f.at >= (a.armedAt || 0) && !(a.kind === 'chg' && now - f.at >= CHG_REARM)) continue;
+    let cur = null, hitCoin = null, hit = false;
+    if(a.kind === 'chg'){
+      cur = a.coin ? (prices[a.coin] && typeof prices[a.coin].chg24 === 'number' ? prices[a.coin].chg24 : null) : tot.chg24;
+      if(cur === null || !isFinite(cur)) continue;
+      hit = a.op === 'up' ? cur >= a.value : a.op === 'down' ? -cur >= a.value : Math.abs(cur) >= a.value;
+    }else if(a.kind === 'drift'){
+      const d = driftOf((cfg.pfs || []).find(p=>p.id === a.pf), prices);
+      if(!d) continue;
+      cur = d.dev; hitCoin = d.id; hit = cur >= a.value;
+    }else{
+      if(a.kind === 'total'){ if(!tot.complete || !(tot.usd > 0)) continue; cur = a.cur === 'USD' ? tot.usd : tot.twd; }
+      else { const p = prices[a.coin]; if(!p) continue; cur = a.cur === 'USD' ? p.usd : p.twd; }
+      if(!(cur > 0)) continue;
+      hit = a.op === 'above' ? cur >= a.value : cur <= a.value;
+    }
+    if(!hit) continue;
+    state.fired[a.id] = {at: now, value: cur, ...(hitCoin ? {hitCoin} : {})};
+    const detail = a.kind === 'chg' ? `目前 ${fmtPct(cur)}` : a.kind === 'drift' ? `目前 ${symOf(cfg, hitCoin)} 偏離 ${cur.toFixed(2)}%`
+      : `目前 ${a.cur === 'USD' ? 'US$' : 'NT$'} ${fmt(cur, cur < 1 ? 8 : 2)}`;
+    if(cfg.alertsPush !== false) messages.push(`🔔 ${ALERT_TITLE[a.kind] || '提醒'}：${a.desc || a.id}（${detail}）`);
+    state.events.push({at: now, type: 'alert', id: a.id, value: cur});
+  }
+  for(const id of Object.keys(state.fired)) if(!alertIds.has(id)) delete state.fired[id]; // 已刪除的提醒
+
+  const L = localParts(now, cfg.tz);
+  for(const plan of cfg.dca || []){
+    const due = dcaDue(plan, L.date);
+    if(!due || state.dca[plan.id] === L.ym) continue;
+    state.dca[plan.id] = L.ym;
+    if(cfg.alertsPush !== false) messages.push(`🔔 定期定額到期：${plan.desc || symOf(cfg, plan.coin)}（${due}），記得到網頁記錄。`);
+    state.events.push({at: now, type: 'dca', id: plan.id});
+  }
+  if(cfg.daily && cfg.daily.on && L.hour >= Number(cfg.daily.hour || 0) && state.dailyLast !== L.date && tot.complete && tot.twd > 0){
+    state.dailyLast = L.date;
+    const lines = [`📊 ${L.date} 資產摘要`, `總資產：NT$ ${fmt(tot.twd, 0)}（US$ ${fmt(tot.usd, 0)}）`];
+    if(tot.chg24 !== null) lines.push(`24 小時：${fmtPct(tot.chg24)}`);
+    if(cfg.cost && cfg.cost.complete && cfg.cost.total > 0){
+      const pnl = tot.twd - cfg.cost.total;
+      lines.push(`未實現損益：${pnl >= 0 ? '+' : ''}${fmt(pnl, 0)} TWD（${fmtPct(pnl / cfg.cost.total * 100)}）`);
+    }
+    const top = Object.entries(cfg.holdings || {}).filter(([id, q])=>q > 0 && prices[id])
+      .map(([id, q])=>({id, v: q * prices[id].twd})).sort((a, b)=>b.v - a.v).slice(0, 5);
+    lines.push('前幾大：' + top.map(x=>`${symOf(cfg, x.id)} ${(x.v / tot.twd * 100).toFixed(1)}%`).join('、'));
+    messages.push(lines.join('\n'));
+  }
+  if(state.events.length > MAX_EVENTS) state.events = state.events.slice(-MAX_EVENTS);
+  return {messages, state};
+}
+// 要查價格的幣：持有的幣 + 幣價／漲跌提醒的幣 + 有偏離提醒的投資組合的幣
+export function priceIds(cfg){
+  const s = new Set(Object.keys(cfg.holdings || {}).filter(id=>cfg.holdings[id] > 0));
+  for(const a of cfg.alerts || []) if(a.coin) s.add(a.coin);
+  for(const p of cfg.pfs || []) for(const id of Object.keys(p.hold || {})) s.add(id);
+  return [...s].sort();
+}
+// CoinGecko simple/price → {id: {usd, twd, chg24}}
+export function parseCgPrices(j){
+  const out = {};
+  for(const [id, p] of Object.entries(j || {})){
+    if(!(p && p.usd > 0)) continue;
+    out[id] = {usd: p.usd, twd: p.twd > 0 ? p.twd : null, chg24: typeof p.usd_24h_change === 'number' ? p.usd_24h_change : null};
+  }
+  return out;
+}
+// 檢查網頁送來的設定，只留需要的欄位
+export function sanitizeConfig(c){
+  if(!c || typeof c !== 'object') throw new Error('設定格式不對');
+  const num = v => (isFinite(Number(v)) ? Number(v) : 0);
+  const map = m => Object.fromEntries(Object.entries(m && typeof m === 'object' ? m : {}).filter(([k, v])=>/^[a-z0-9-]{1,80}$/.test(k) && isFinite(Number(v))).map(([k, v])=>[k, Number(v)]));
+  const str = (v, n = 200) => String(v == null ? '' : v).slice(0, n);
+  const alerts = (Array.isArray(c.alerts) ? c.alerts : []).slice(0, 200).filter(a=>a && a.id && ['total', 'coin', 'drift', 'chg'].includes(a.kind))
+    .map(a=>({id: str(a.id, 40), kind: a.kind, coin: a.coin ? str(a.coin, 80) : null, pf: a.pf ? str(a.pf, 40) : null, op: str(a.op, 10), cur: str(a.cur, 5),
+              value: num(a.value), armedAt: num(a.armedAt), desc: str(a.desc)}));
+  const pfs = (Array.isArray(c.pfs) ? c.pfs : []).slice(0, 50).map(p=>({id: str(p.id, 40), name: str(p.name, 60), hold: map(p.hold), target: map(p.target)}));
+  const dca = (Array.isArray(c.dca) ? c.dca : []).slice(0, 100).map(x=>({id: str(x.id, 40), coin: str(x.coin, 80), amount: num(x.amount), day: num(x.day),
+    start: str(x.start, 10), lastDone: str(x.lastDone, 7), active: x.active !== false, desc: str(x.desc)}));
+  const push = c.push || {};
+  return {alerts, pfs, dca, holdings: map(c.holdings), symbols: Object.fromEntries(Object.entries(c.symbols || {}).slice(0, 500).map(([k, v])=>[str(k, 80), str(v, 15)])),
+    cost: {total: num(c.cost && c.cost.total), complete: !!(c.cost && c.cost.complete)},
+    push: {tgToken: str(push.tgToken), tgChat: str(push.tgChat, 40), dcHook: str(push.dcHook, 300)},
+    alertsPush: c.alertsPush !== false, daily: {on: !!(c.daily && c.daily.on), hour: num(c.daily && c.daily.hour)},
+    tz: Math.max(-720, Math.min(840, num(c.tz))), updatedAt: num(c.updatedAt)};
+}
+
+/* ---------------- 網路 ---------------- */
+
+async function sendPush(push, text){
+  const res = [];
+  if(push.tgToken && push.tgChat){
+    const r = await fetch(`https://api.telegram.org/bot${push.tgToken}/sendMessage`, {method: 'POST', headers: {'content-type': 'application/json'},
+      body: JSON.stringify({chat_id: push.tgChat, text: text.slice(0, 4000), disable_web_page_preview: true})}).catch(e=>({ok: false, status: e.message}));
+    res.push(['Telegram', r.ok, r.ok ? '已送出' : `HTTP ${r.status}`]);
+  }
+  if(push.dcHook && /^https:\/\/(discord\.com|discordapp\.com|ptb\.discord\.com|canary\.discord\.com)\/api\/webhooks\//.test(push.dcHook)){
+    const r = await fetch(push.dcHook, {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({content: text.slice(0, 1900)})})
+      .catch(e=>({ok: false, status: e.message}));
+    res.push(['Discord', r.ok, r.ok ? '已送出' : `HTTP ${r.status}`]);
+  }
+  return res;
+}
+async function fetchPrices(ids){
+  const out = {};
+  for(let i = 0; i < ids.length; i += 200){
+    const url = `https://api.coingecko.com/api/v3/simple/price?ids=${encodeURIComponent(ids.slice(i, i + 200).join(','))}&vs_currencies=usd,twd&include_24hr_change=true`;
+    const r = await fetch(url, {headers: {accept: 'application/json', 'user-agent': 'crypto-pie-worker'}});
+    if(!r.ok) throw new Error(`CoinGecko HTTP ${r.status}`);
+    Object.assign(out, parseCgPrices(await r.json()));
+  }
+  return out;
+}
+export async function runCheck(env, now = Date.now()){
+  const cfg = await env.CP_KV.get('config', 'json');
+  if(!cfg) return {skipped: '還沒有設定'};
+  const old = (await env.CP_KV.get('state', 'json')) || {};
+  let prices = {}, error = '';
+  try{ prices = await fetchPrices(priceIds(cfg)); }catch(e){ error = e.message; }
+  const {messages, state} = error ? {messages: [], state: JSON.parse(JSON.stringify(old))} : evaluate(cfg, prices, old, now);
+  for(const m of messages) await sendPush(cfg.push || {}, m);
+  state.lastError = error || '';
+  const changed = JSON.stringify({...state, lastRun: 0}) !== JSON.stringify({...old, lastRun: 0});
+  if(changed || !old.lastRun || now - old.lastRun >= LAST_RUN_GAP){
+    state.lastRun = now;
+    await env.CP_KV.put('state', JSON.stringify(state));
+  }
+  return {sent: messages.length, error, priced: Object.keys(prices).length};
+}
+
+/* ---------------- HTTP ---------------- */
+
+function corsHeaders(env){
+  return {'Access-Control-Allow-Origin': env.ALLOW_ORIGIN || '*', 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+          'Access-Control-Allow-Headers': [...PROXY_HEADERS, 'authorization'].join(', '), 'Vary': 'Origin'};
+}
+function authed(req, env){
+  const want = `Bearer ${env.CP_SECRET || ''}`, got = req.headers.get('authorization') || '';
+  if(!env.CP_SECRET || got.length !== want.length) return false;
+  let d = 0; for(let i = 0; i < want.length; i++) d |= want.charCodeAt(i) ^ got.charCodeAt(i);
+  return d === 0;
+}
+export default {
+  async fetch(req, env){
+    const cors = corsHeaders(env);
+    const json = (o, status = 200) => new Response(JSON.stringify(o), {status, headers: {...cors, 'content-type': 'application/json; charset=utf-8'}});
+    if(req.method === 'OPTIONS') return new Response(null, {headers: cors});
+    const url = new URL(req.url);
+    const target = url.searchParams.get('url');
+    if(target !== null){ // 交易所 API 代理
+      if(!PROXY_RE.test(target)) return new Response('不允許的網址', {status: 400, headers: cors});
+      const h = new Headers();
+      for(const k of PROXY_HEADERS){ const v = req.headers.get(k); if(v) h.set(k, v); }
+      const r = await fetch(target, {method: req.method, headers: h, body: req.method === 'POST' ? await req.text() : undefined});
+      const out = new Response(r.body, r);
+      for(const [k, v] of Object.entries(cors)) out.headers.set(k, v);
+      return out;
+    }
+    if(url.pathname === '/' && req.method === 'GET') return json({ok: true, app: 'crypto-pie-worker'});
+    if(!authed(req, env)) return json({error: '密鑰不正確'}, 401);
+    if(!env.CP_KV) return json({error: '沒有綁定 KV（CP_KV）'}, 500);
+    try{
+      if(url.pathname === '/config' && req.method === 'POST'){
+        const cfg = sanitizeConfig(await req.json());
+        await env.CP_KV.put('config', JSON.stringify(cfg));
+        return json({ok: true, alerts: cfg.alerts.length, coins: priceIds(cfg).length});
+      }
+      if(url.pathname === '/state' && req.method === 'GET') return json((await env.CP_KV.get('state', 'json')) || {});
+      if(url.pathname === '/run' && req.method === 'POST') return json(await runCheck(env));
+      if(url.pathname === '/test' && req.method === 'POST'){
+        const cfg = (await env.CP_KV.get('config', 'json')) || {};
+        const res = await sendPush(cfg.push || {}, '✅ 加密貨幣資產圓餅圖：Worker 測試訊息');
+        return json({ok: true, res});
+      }
+    }catch(e){ return json({error: e.message}, 400); }
+    return json({error: '找不到'}, 404);
+  },
+  async scheduled(event, env, ctx){ ctx.waitUntil(runCheck(env)); }
+};

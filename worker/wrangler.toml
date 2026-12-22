@@ -1,0 +1,19 @@
+# Cloudflare Worker 設定（部署步驟見 README「背景提醒：Cloudflare Worker」）
+name = "crypto-pie-worker"
+main = "crypto-pie-worker.mjs"
+compatibility_date = "2026-01-01"
+
+# 每 5 分鐘檢查一次提醒
+[triggers]
+crons = ["*/5 * * * *"]
+
+[vars]
+# 改成你使用網頁的來源（不含路徑），例如 https://你的帳號.github.io
+ALLOW_ORIGIN = "https://btolonq222-code.github.io"
+
+# 先執行 npx wrangler kv namespace create CP_KV，把印出的 id 填到這裡
+[[kv_namespaces]]
+binding = "CP_KV"
+id = "填入 KV 命名空間 id"
+
+# 密鑰不要寫在這個檔案：執行 npx wrangler secret put CP_SECRET 後輸入一串長的隨機字串

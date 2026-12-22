@@ -41,8 +41,16 @@ function normalizeTx(t){
   if(t.batch) tx.batch = String(t.batch); // 匯入批次，用來整批復原
   const tag = normalizeTag(t.tag);
   if(tag) tx.tag = tag;                    // 策略標籤（例如 長期、波段）
+  if(t.link) tx.link = String(t.link);     // 幣換幣：賣出與買入兩筆共用同一個 link
+  // 空投/質押收益：取得當天的每單位市價（TWD，可沒有）；收益計價選「市價」時當成本，報稅時列為收益所得
+  const fmv = Number(t.fmv);
+  if(type === 'reward' && fmv > 0 && isFinite(fmv)) tx.fmv = fmv;
   return tx;
 }
+// 收益（reward）的成本：zero = 零成本（預設）、market = 取得當天市價（需要交易有 fmv）
+const REWARD_BASES = {zero: '零成本', market: '取得當天市價'};
+let rewardBasis = 'zero';
+function setRewardBasis(b){ rewardBasis = REWARD_BASES[b] ? b : 'zero'; return rewardBasis; }
 // 標籤：去掉前後空白、最多 20 字；空字串 = 沒有標籤
 function normalizeTag(v){ return v === undefined || v === null ? '' : String(v).trim().slice(0, 20); }
 
@@ -54,8 +62,10 @@ function setCostMethod(m){ costMethod = COST_METHODS[m] ? m : 'avg'; return cost
 // 依日期（同日依輸入順序）逐筆計算每個幣種的持有數量、剩餘成本與已實現損益
 // years：各年度的賣出統計；flows：[日期, 金額] 現金流（投入為負、取回為正），算年化報酬用
 // sales：每一筆賣出／扣幣手續費的處分明細（報稅、標籤損益用）；lots：FIFO 的買入批次 {q, c}，lh 是第一個還沒用完的批次
-function newTxStat(method = costMethod){
-  return {m: method === 'fifo' ? 'fifo' : 'avg', qty:0, cost:0, realized:0, count:0, oversell:false, years:{}, flows:[], sales:[], lots:[], lh:0};
+// rewards：每筆收益 {date, txId, tag, qty, value（取得時市價總值，沒有 fmv 時為 null）}
+function newTxStat(method = costMethod, rb = rewardBasis){
+  return {m: method === 'fifo' ? 'fifo' : 'avg', rb: rb === 'market' ? 'market' : 'zero',
+          qty:0, cost:0, realized:0, count:0, oversell:false, years:{}, flows:[], sales:[], rewards:[], lots:[], lh:0};
 }
 // FIFO：從最早的批次開始扣 q 單位，回傳被移走的成本
 function takeLots(s, q){
@@ -71,18 +81,25 @@ function takeLots(s, q){
 // 把一筆交易套用到某幣種的累計狀態（calcTxs、走勢圖、回推歷史共用）
 function stepTx(s, t){
   s.count++;
+  const yearOf = ()=>{ const k = t.date.slice(0, 4); return s.years[k] || (s.years[k] = {sells:0, qty:0, proceeds:0, cost:0, fee:0, feeLoss:0, realized:0, income:0}); };
   if(txTypeOf(t).inc){
-    const amt = t.qty * t.price + t.fee; // reward 的 price/fee 為 0 → 零成本
+    const isRw = t.type === 'reward';
+    const mv = isRw && t.fmv > 0 ? t.qty * t.fmv : 0;
+    // 收益：預設零成本；選「市價」時以取得時市價當成本（不是投入的現金，不算進現金流）
+    const amt = isRw ? (s.rb === 'market' ? mv : 0) : t.qty * t.price + t.fee;
     s.qty += t.qty; s.cost += amt;
     if(s.m === 'fifo') s.lots.push({q: t.qty, c: amt});
-    if(amt > 0) s.flows.push([t.date, -amt]);
+    if(!isRw && amt > 0) s.flows.push([t.date, -amt]);
+    if(isRw){
+      s.rewards.push({date: t.date, txId: t.id, tag: t.tag || '', qty: t.qty, value: mv > 0 ? mv : null});
+      if(mv > 0) yearOf().income += mv;
+    }
     return;
   }
   let q = t.qty;
   if(q > s.qty * (1 + 1e-9)){ s.oversell = true; q = s.qty; } // 減少超過持有：超出部分視為零成本
   // 被移走的成本：平均成本法 = 數量 × 均價；FIFO = 最早買入的批次
   const rc = s.m === 'fifo' ? Math.min(takeLots(s, q), s.cost) : (s.qty > 0 ? q * s.cost / s.qty : 0);
-  const yearOf = ()=>{ const k = t.date.slice(0, 4); return s.years[k] || (s.years[k] = {sells:0, qty:0, proceeds:0, cost:0, fee:0, feeLoss:0, realized:0}); };
   if(t.type === 'sell'){
     const r = t.qty * t.price - t.fee - rc, y = yearOf();
     s.realized += r;
@@ -98,9 +115,9 @@ function stepTx(s, t){
   if(s.qty < 1e-12){ s.qty = 0; s.cost = 0; s.lots = []; s.lh = 0; }
   else if(s.cost < 0) s.cost = 0;
 }
-function calcTxs(txs, method){
+function calcTxs(txs, method, rb){
   const by = {};
-  for(const t of txs) stepTx(by[t.coin] || (by[t.coin] = newTxStat(method)), t);
+  for(const t of txs) stepTx(by[t.coin] || (by[t.coin] = newTxStat(method, rb)), t);
   return by;
 }
 // 年化報酬率（XIRR）：flows = [[日期, 金額]]，需要同時有正負現金流，期間至少 30 天
@@ -277,7 +294,11 @@ function parseOkxCsv(name, text){
     if(r.includes('Date(UTC)') && (r.includes('Pair') || r.includes('Market'))){ hi = i; fmt = 'binance'; break; }
     if(r.includes('UTC_Time') && r.includes('Operation') && r.includes('Coin') && r.includes('Change')){ hi = i; fmt = 'bnstmt'; break; }
   }
-  if(hi < 0) throw new Error('看不出是哪種匯出檔（支援 OKX 的 Order History、Trading History、MAX 提領紀錄與 Binance 的成交紀錄、帳戶明細）');
+  if(hi < 0){
+    const e = new Error('看不出是哪種匯出檔（支援 OKX 的 Order History、Trading History、MAX 提領紀錄與 Binance 的成交紀錄、帳戶明細）');
+    e.unknown = true; // 由介面改用自訂欄位對應
+    throw e;
+  }
   const h = rows[hi].map(c=>c.trim());
   const col = n => { const i = h.indexOf(n); if(i < 0) throw new Error(`缺少欄位「${n}」`); return i; };
   const optCol = n => h.indexOf(n);
@@ -486,7 +507,95 @@ function parseBinanceStatement(data, col){
   }
   return {recs, sk, otherTypes};
 }
-const IMP_FMT_LABEL = {bill: 'OKX 交易帳單', order: 'OKX 委託紀錄', max: 'MAX 提領紀錄', binance: 'Binance 成交紀錄', bnstmt: 'Binance 帳戶明細'};
+const IMP_FMT_LABEL = {bill: 'OKX 交易帳單', order: 'OKX 委託紀錄', max: 'MAX 提領紀錄', binance: 'Binance 成交紀錄', bnstmt: 'Binance 帳戶明細', generic: '自訂欄位 CSV'};
+
+/* ================= 通用 CSV（自訂欄位對應） ================= */
+// 欄位：date 日期時間、side 類型（或 sideFixed 固定類型）、sym 幣種代號（或 pair 交易對）、qty 數量、price 單價（或 total 總額）、fee 手續費
+// cur：金額幣別 USD（含 USDT 等穩定幣）或 TWD；feeIn：手續費單位 quote（同金額幣別）或 base（以幣計）；utc：時間是 UTC
+const GENERIC_FIELDS = ['date', 'side', 'sym', 'pair', 'qty', 'price', 'total', 'fee'];
+const GENERIC_GUESS = {
+  date: /^(date|time|datetime|timestamp|created|日期|時間|成交時間|交易時間)/i,
+  side: /^(side|type|direction|action|operation|類型|方向|買賣|交易類型)/i,
+  sym: /^(symbol|coin|currency|asset|token|幣|幣種|代號|資產)/i,
+  pair: /^(pair|market|instrument|交易對|市場)/i,
+  qty: /^(qty|quantity|amount|size|volume|executed|filled|數量|成交數量)/i,
+  price: /^(price|rate|avg|單價|價格|成交價|成交均價)/i,
+  total: /^(total|value|cost|funds|notional|總額|金額|成交金額|總價)/i,
+  fee: /^(fee|commission|手續費)/i
+};
+// 依標題猜欄位：每個欄位用第一個符合的標題
+function guessGenericMap(header){
+  const m = {cur: 'USD', feeIn: 'quote', utc: false, sideFixed: ''}, used = new Set();
+  for(const f of GENERIC_FIELDS){
+    const h = header.find(x=>!used.has(x) && GENERIC_GUESS[f].test(String(x).trim()));
+    if(h !== undefined){ m[f] = h; used.add(h); }
+  }
+  if(m.sym && m.pair) delete m.pair; // 兩個都猜到時用幣種欄
+  if(header.some(x=>/twd|台幣|新台幣/i.test(x))) m.cur = 'TWD';
+  if(header.some(x=>/utc/i.test(x))) m.utc = true;
+  return m;
+}
+function genericSide(v){
+  const x = String(v || '').trim().toLowerCase();
+  if(!x) return null;
+  if(/reward|earn|stak|interest|airdrop|distribution|bonus|收益|利息|空投|質押|獎勵/.test(x)) return 'reward';
+  if(/withdraw|send|transfer.?out|提領|提幣|轉出|^out$/.test(x)) return 'out';
+  if(/deposit|receive|transfer.?in|入金|充值|轉入|^in$/.test(x)) return 'in';
+  if(/sell|^s$|ask|賣/.test(x)) return 'sell';
+  if(/buy|^b$|bid|買/.test(x)) return 'buy';
+  return null;
+}
+// 日期：2024-01-02 03:04:05、2024/1/2 3:04、Unix 秒或毫秒；utc = true 時轉成本地時間
+function genericTime(v, utc){
+  const x = String(v || '').trim();
+  if(/^\d{10}(\d{3})?(\.\d+)?$/.test(x)){
+    const d = new Date(x.length >= 13 ? Number(x) : Number(x) * 1000), z = n => String(n).padStart(2, '0');
+    return isNaN(d) ? null : `${localDateStr(d)} ${z(d.getHours())}:${z(d.getMinutes())}:${z(d.getSeconds())}`;
+  }
+  const m = x.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+  if(!m) return null;
+  const z = n => String(n || 0).padStart(2, '0');
+  const s = `${m[1]}-${z(m[2])}-${z(m[3])} ${z(m[4])}:${z(m[5])}:${z(m[6])}`;
+  return utc ? utcToLocal(s) : s;
+}
+// rows：標題列之後的資料列；header：標題；map：欄位 → 標題名稱
+function parseGenericCsv(header, rows, map){
+  const idx = f => map[f] ? header.indexOf(map[f]) : -1;
+  const I = {}; for(const f of GENERIC_FIELDS) I[f] = idx(f);
+  if(I.date < 0) throw new Error('請選擇「日期」欄位');
+  if(I.qty < 0) throw new Error('請選擇「數量」欄位');
+  if(I.sym < 0 && I.pair < 0) throw new Error('請選擇「幣種」或「交易對」欄位');
+  if(I.side < 0 && !map.sideFixed) throw new Error('請選擇「類型」欄位，或指定全部都是同一種類型');
+  const recs = [], sk = {swap:0, quote:0, other:0, feeOther:0, fiat:0}, otherTypes = {}, seen = {};
+  const twd = map.cur === 'TWD';
+  for(const r of rows){
+    const cell = i => i >= 0 ? String(r[i] || '').trim() : '';
+    const time = genericTime(cell(I.date), !!map.utc);
+    const sideRaw = I.side >= 0 ? cell(I.side) : map.sideFixed;
+    const side = I.side >= 0 ? genericSide(sideRaw) : map.sideFixed;
+    let sym = I.sym >= 0 ? cell(I.sym).toUpperCase() : splitPair(cell(I.pair))[0];
+    sym = sym.replace(/[^A-Z0-9]/g, '');
+    const qty = Math.abs(impNum(cell(I.qty).replace(/,/g, '')));
+    if(!time || !sym || !(qty > 0)){ sk.other++; continue; }
+    if(!side){ otherTypes[sideRaw || '(空白)'] = (otherTypes[sideRaw || '(空白)'] || 0) + 1; continue; }
+    if(FIAT_SYMS.has(sym)){ sk.fiat++; continue; }
+    let price = I.price >= 0 ? Math.abs(impNum(cell(I.price).replace(/,/g, ''))) : 0;
+    if(!(price > 0) && I.total >= 0) price = Math.abs(impNum(cell(I.total).replace(/,/g, ''))) / qty;
+    if((side === 'buy' || side === 'sell') && !(price > 0)){ sk.other++; continue; }
+    let fee = I.fee >= 0 ? Math.abs(impNum(cell(I.fee).replace(/,/g, ''))) : 0;
+    if(map.feeIn === 'base') fee *= price;
+    const key = r.join('\u0001'); seen[key] = (seen[key] || 0) + 1; // 完全相同的列用出現次數區分
+    recs.push({src: 'csv:' + key.slice(0, 300) + '#' + seen[key], time, date: time.slice(0, 10), sym, side, qty,
+               priceUsd: price, feeUsd: side === 'buy' || side === 'sell' || side === 'in' ? fee : 0, twd,
+               kind: side === 'in' || side === 'out' ? 'transfer' : side === 'reward' ? 'reward' : undefined, ex: 'CSV'});
+  }
+  return {recs, sk, otherTypes};
+}
+// 找標題列：前 10 列裡第一個至少 3 個非空欄位的列
+function genericHeaderRow(rows){
+  for(let i = 0; i < Math.min(rows.length, 10); i++) if(rows[i].filter(c=>String(c).trim()).length >= 3) return i;
+  return -1;
+}
 
 function csvCell(v){
   if(v === null || v === undefined) return '';
@@ -509,10 +618,19 @@ const TAX_REGIONS = {overseas: '境外（海外交易所／錢包）', domestic:
 // items = [{pf: {name, region}, stats: {幣種: txStat}}] → 指定年度的處分明細與依境內外的彙總
 function taxYearReport(items, year){
   const rows = [], sum = {};
-  for(const r of Object.keys(TAX_REGIONS)) sum[r] = {count: 0, proceeds: 0, cost: 0, fee: 0, gain: 0, loss: 0, net: 0};
+  const rewards = [];
+  for(const r of Object.keys(TAX_REGIONS)) sum[r] = {count: 0, proceeds: 0, cost: 0, fee: 0, gain: 0, loss: 0, net: 0, income: 0, rewards: 0, noValue: 0};
   for(const {pf, stats} of items){
     const region = TAX_REGIONS[pf.region] ? pf.region : 'overseas';
     for(const [coin, s] of Object.entries(stats)){
+      // 收益（質押、利息、空投）：取得時市價視為收益所得
+      for(const x of s.rewards || []){
+        if(x.date.slice(0, 4) !== String(year)) continue;
+        const a = sum[region];
+        a.rewards++;
+        if(x.value > 0) a.income += x.value; else a.noValue++;
+        rewards.push({pf: pf.name, region, coin, ...x});
+      }
       for(const x of s.sales){
         if(x.date.slice(0, 4) !== String(year)) continue;
         rows.push({pf: pf.name, region, coin, ...x});
@@ -522,13 +640,17 @@ function taxYearReport(items, year){
       }
     }
   }
-  rows.sort((a, b)=>a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
-  return {rows, sum};
+  const byDate = (a, b)=>a.date < b.date ? -1 : a.date > b.date ? 1 : 0;
+  rows.sort(byDate); rewards.sort(byDate);
+  return {rows, sum, rewards};
 }
 // 有處分紀錄的年度（新到舊）
 function taxYears(items){
   const ys = new Set();
-  for(const {stats} of items) for(const s of Object.values(stats)) for(const x of s.sales) ys.add(x.date.slice(0, 4));
+  for(const {stats} of items) for(const s of Object.values(stats)){
+    for(const x of s.sales) ys.add(x.date.slice(0, 4));
+    for(const x of s.rewards || []) ys.add(x.date.slice(0, 4));
+  }
   return [...ys].sort().reverse();
 }
 // 最低稅負制試算：overseasNet = 全戶海外所得（虧損以 0 計）；netIncome = 綜合所得淨額；regularTax = 一般所得稅額
@@ -671,63 +793,20 @@ function dcaNext(plan, today){
   }
   return null;
 }
+// 本月以前還沒處理的月份（例如好幾個月沒開網頁）：回傳各月扣款日，最多 36 個月；沒有 lastDone 也沒有 start 時無法判斷，回傳空陣列
+function dcaMissed(plan, today){
+  if(!plan || !plan.active || !(plan.amount > 0)) return [];
+  const cur = today.slice(0, 7), out = [];
+  let ym = plan.lastDone ? nextYm(plan.lastDone) : plan.start ? plan.start.slice(0, 7) : cur;
+  for(let i = 0; i < 36 && ym < cur; i++, ym = nextYm(ym)){
+    const d = dcaDayOf(plan, ym);
+    if(!plan.start || d >= plan.start) out.push(d);
+  }
+  return out;
+}
 // 用目前台幣價格換成數量（手續費從投入金額裡扣）
 function dcaTx(plan, price, date){
   if(!(price > 0) || !(plan.amount > 0)) return null;
   const fee = plan.amount * (Number(plan.feePct) || 0) / 100;
   return {date, coin: plan.coin, type: 'buy', qty: +((plan.amount - fee) / price).toPrecision(12), price, fee: +fee.toFixed(2), note: '定期定額', tag: plan.tag || ''};
 }
-
-/* ================= 交易所 API 與鏈上餘額 ================= */
-const toHex = u8 => Array.from(u8, b=>b.toString(16).padStart(2, '0')).join('');
-function toB64(u8){ let x = ''; for(let i = 0; i < u8.length; i++) x += String.fromCharCode(u8[i]); return btoa(x); }
-async function hmacSha256(secret, msg){
-  const enc = new TextEncoder();
-  const key = await crypto.subtle.importKey('raw', enc.encode(secret), {name: 'HMAC', hash: 'SHA-256'}, false, ['sign']);
-  return new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode(msg)));
-}
-// OKX：base64(HMAC-SHA256(timestamp + method + requestPath + body))
-async function okxSign(secret, ts, method, path, body = ''){ return toB64(await hmacSha256(secret, ts + method.toUpperCase() + path + body)); }
-// Binance：hex(HMAC-SHA256(query string))
-async function binanceSign(secret, query){ return toHex(await hmacSha256(secret, query)); }
-// 回傳 {代號: 數量}（合計各帳戶），數量 ≤ 0 的略過
-function addBal(out, sym, v){ sym = String(sym || '').toUpperCase(); v = Number(v); if(sym && v > 0) out[sym] = (out[sym] || 0) + v; return out; }
-// OKX：交易帳戶 /api/v5/account/balance、資金帳戶 /api/v5/asset/balances、活期簡單賺幣 /api/v5/finance/savings/balance
-function parseOkxBalances({trading, funding, savings} = {}){
-  const out = {};
-  for(const a of (trading && trading.data) || []) for(const d of a.details || []) addBal(out, d.ccy, d.cashBal !== undefined ? d.cashBal : d.eq);
-  for(const d of (funding && funding.data) || []) addBal(out, d.ccy, d.bal);
-  for(const d of (savings && savings.data) || []) addBal(out, d.ccy, d.amt);
-  return out;
-}
-// Binance：現貨 /api/v3/account（free + locked）、資金帳戶 /sapi/v1/asset/get-funding-asset、活期理財 /sapi/v1/simple-earn/flexible/position
-function parseBinanceBalances({spot, funding, earn} = {}){
-  const out = {};
-  for(const b of (spot && spot.balances) || []) addBal(out, b.asset, Number(b.free) + Number(b.locked));
-  for(const b of Array.isArray(funding) ? funding : []) addBal(out, b.asset, Number(b.free) + Number(b.locked || 0) + Number(b.freeze || 0));
-  for(const r of (earn && earn.rows) || []) addBal(out, r.asset, r.totalAmount);
-  // Binance 理財的代號有時是 LD 開頭（LDBTC = 活期 BTC）
-  for(const k of Object.keys(out)) if(/^LD[A-Z0-9]{2,}$/.test(k) && !['LDO'].includes(k)){ addBal(out, k.slice(2), out[k]); delete out[k]; }
-  return out;
-}
-// 鏈上餘額
-const WALLET_CHAINS = {
-  btc: {label: 'Bitcoin', coin: 'bitcoin', sym: 'BTC', re: /^(bc1[02-9ac-hj-np-z]{11,71}|[13][1-9A-HJ-NP-Za-km-z]{25,34})$/},
-  eth: {label: 'Ethereum', coin: 'ethereum', sym: 'ETH', re: /^0x[0-9a-fA-F]{40}$/},
-  sol: {label: 'Solana', coin: 'solana', sym: 'SOL', re: /^[1-9A-HJ-NP-Za-km-z]{32,44}$/}
-};
-function walletAddrOk(chain, addr){ const c = WALLET_CHAINS[chain]; return !!c && c.re.test(String(addr || '').trim()); }
-// mempool.space /api/address/{addr}：已確認 + 未確認，單位 sat
-function parseMempoolAddr(j){
-  if(!j || !j.chain_stats) return null;
-  const c = j.chain_stats, m = j.mempool_stats || {};
-  return ((c.funded_txo_sum - c.spent_txo_sum) + ((m.funded_txo_sum || 0) - (m.spent_txo_sum || 0))) / 1e8;
-}
-// JSON-RPC eth_getBalance 的十六進位 wei → ETH
-function weiHexToEth(hex){
-  if(typeof hex !== 'string' || !/^0x[0-9a-f]*$/i.test(hex)) return null;
-  const w = BigInt(hex === '0x' ? '0x0' : hex), unit = 10n ** 18n;
-  return Number(w / unit) + Number(w % unit) / 1e18;
-}
-// Solana getBalance：{result: {value: lamports}}
-function lamportsToSol(j){ const v = j && j.result && j.result.value; return typeof v === 'number' ? v / 1e9 : null; }
