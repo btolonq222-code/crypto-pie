@@ -1,0 +1,733 @@
+// 純計算與解析函式：不碰 DOM、不連網，瀏覽器和測試（tests/run-tests.js）共用。
+// 與 app.js 共用全域範圍（一般 <script>），由 index.html 先載入這個檔案。
+"use strict";
+
+function localDateStr(d = new Date()){
+  const p = n => String(n).padStart(2,'0');
+  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}`;
+}
+
+function newPfId(){ return 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2,6); }
+
+/* ================= 交易紀錄（平均成本法） ================= */
+// tx: {id, date:'YYYY-MM-DD', coin, type, qty, price（每單位 TWD）, fee（TWD）, note?}
+// type：buy 買入、sell 賣出、in 轉入（單價 = 每單位成本）、reward 空投/質押收益（零成本）、
+//       out 轉出（依均價移除成本，不算損益）、fee 扣幣手續費（移除的成本算已實現損失）
+// inc：增加持有；price/fee：表單是否需要單價、台幣手續費（不需要的一律存 0）
+const TX_TYPES = {
+  buy:    {label:'買入',          inc:true,  price:true,  fee:true,  cls:'up'},
+  sell:   {label:'賣出',          inc:false, price:true,  fee:true,  cls:'down'},
+  in:     {label:'轉入',          inc:true,  price:true,  fee:true,  cls:'up'},
+  reward: {label:'空投/質押收益', inc:true,  price:false, fee:false, cls:'up'},
+  out:    {label:'轉出',          inc:false, price:false, fee:false, cls:'down'},
+  fee:    {label:'扣幣手續費',    inc:false, price:false, fee:false, cls:'down'}
+};
+const txTypeOf = t => TX_TYPES[t.type] || TX_TYPES.buy;
+// 交易總額（TWD）：買入/轉入 = 數量×單價+手續費、賣出 = 數量×單價−手續費；其他類型沒有台幣金額
+function txTotal(t){
+  if(t.type === 'buy' || t.type === 'in') return t.qty * t.price + t.fee;
+  if(t.type === 'sell') return t.qty * t.price - t.fee;
+  return null;
+}
+function normalizeTx(t){
+  if(!t || typeof t !== 'object' || !t.coin || !/^\d{4}-\d{2}-\d{2}$/.test(t.date)) return null;
+  const type = TX_TYPES[t.type] ? t.type : 'buy';
+  const tt = TX_TYPES[type];
+  const qty = Number(t.qty), price = tt.price ? Number(t.price) : 0, fee = tt.fee ? (Number(t.fee) || 0) : 0;
+  if(!(qty > 0) || !(price >= 0) || !(fee >= 0) || !isFinite(qty) || !isFinite(price) || !isFinite(fee)) return null;
+  const tx = {id: t.id ? String(t.id) : newPfId(), date: t.date, coin: String(t.coin), type, qty, price, fee};
+  if(t.note) tx.note = String(t.note);
+  if(t.src) tx.src = String(t.src);     // 匯入來源（如 okx:訂單編號，多筆合併用 | 分隔），用來避免重複匯入
+  if(t.batch) tx.batch = String(t.batch); // 匯入批次，用來整批復原
+  const tag = normalizeTag(t.tag);
+  if(tag) tx.tag = tag;                    // 策略標籤（例如 長期、波段）
+  return tx;
+}
+// 標籤：去掉前後空白、最多 20 字；空字串 = 沒有標籤
+function normalizeTag(v){ return v === undefined || v === null ? '' : String(v).trim().slice(0, 20); }
+
+// 成本計算方式：avg = 平均成本法（預設）、fifo = 先進先出。newTxStat 建立時決定，之後同一個狀態不會改變。
+const COST_METHODS = {avg: '平均成本法', fifo: '先進先出（FIFO）'};
+let costMethod = 'avg';
+function setCostMethod(m){ costMethod = COST_METHODS[m] ? m : 'avg'; return costMethod; }
+
+// 依日期（同日依輸入順序）逐筆計算每個幣種的持有數量、剩餘成本與已實現損益
+// years：各年度的賣出統計；flows：[日期, 金額] 現金流（投入為負、取回為正），算年化報酬用
+// sales：每一筆賣出／扣幣手續費的處分明細（報稅、標籤損益用）；lots：FIFO 的買入批次 {q, c}，lh 是第一個還沒用完的批次
+function newTxStat(method = costMethod){
+  return {m: method === 'fifo' ? 'fifo' : 'avg', qty:0, cost:0, realized:0, count:0, oversell:false, years:{}, flows:[], sales:[], lots:[], lh:0};
+}
+// FIFO：從最早的批次開始扣 q 單位，回傳被移走的成本
+function takeLots(s, q){
+  let rc = 0;
+  while(q > 0 && s.lh < s.lots.length){
+    const L = s.lots[s.lh];
+    if(L.q <= q * (1 + 1e-12)){ rc += L.c; q -= L.q; s.lh++; }
+    else{ const c = L.c * q / L.q; rc += c; L.c -= c; L.q -= q; q = 0; }
+  }
+  if(s.lh > 512 && s.lh * 2 > s.lots.length){ s.lots = s.lots.slice(s.lh); s.lh = 0; } // 偶爾清掉用完的批次
+  return rc;
+}
+// 把一筆交易套用到某幣種的累計狀態（calcTxs、走勢圖、回推歷史共用）
+function stepTx(s, t){
+  s.count++;
+  if(txTypeOf(t).inc){
+    const amt = t.qty * t.price + t.fee; // reward 的 price/fee 為 0 → 零成本
+    s.qty += t.qty; s.cost += amt;
+    if(s.m === 'fifo') s.lots.push({q: t.qty, c: amt});
+    if(amt > 0) s.flows.push([t.date, -amt]);
+    return;
+  }
+  let q = t.qty;
+  if(q > s.qty * (1 + 1e-9)){ s.oversell = true; q = s.qty; } // 減少超過持有：超出部分視為零成本
+  // 被移走的成本：平均成本法 = 數量 × 均價；FIFO = 最早買入的批次
+  const rc = s.m === 'fifo' ? Math.min(takeLots(s, q), s.cost) : (s.qty > 0 ? q * s.cost / s.qty : 0);
+  const yearOf = ()=>{ const k = t.date.slice(0, 4); return s.years[k] || (s.years[k] = {sells:0, qty:0, proceeds:0, cost:0, fee:0, feeLoss:0, realized:0}); };
+  if(t.type === 'sell'){
+    const r = t.qty * t.price - t.fee - rc, y = yearOf();
+    s.realized += r;
+    y.sells++; y.qty += t.qty; y.proceeds += t.qty * t.price; y.fee += t.fee; y.cost += rc; y.realized += r;
+    s.flows.push([t.date, t.qty * t.price - t.fee]);
+    s.sales.push({date: t.date, txId: t.id, tag: t.tag || '', type: 'sell', qty: t.qty, proceeds: t.qty * t.price, fee: t.fee, cost: rc, realized: r});
+  }else if(t.type === 'fee'){
+    const y = yearOf();
+    s.realized -= rc; y.feeLoss += rc; y.realized -= rc; // 被扣掉的幣，成本直接認列為損失
+    if(rc > 0) s.sales.push({date: t.date, txId: t.id, tag: t.tag || '', type: 'fee', qty: q, proceeds: 0, fee: 0, cost: rc, realized: -rc});
+  }else if(rc > 0) s.flows.push([t.date, rc]); // out（轉出）：成本跟著幣一起移走、不影響損益；年化報酬視為以成本取回
+  s.cost -= rc; s.qty -= q;
+  if(s.qty < 1e-12){ s.qty = 0; s.cost = 0; s.lots = []; s.lh = 0; }
+  else if(s.cost < 0) s.cost = 0;
+}
+function calcTxs(txs, method){
+  const by = {};
+  for(const t of txs) stepTx(by[t.coin] || (by[t.coin] = newTxStat(method)), t);
+  return by;
+}
+// 年化報酬率（XIRR）：flows = [[日期, 金額]]，需要同時有正負現金流，期間至少 30 天
+// 先用牛頓法（快），沒收斂再用二分搜尋（穩）
+function xirr(flows){
+  if(flows.length < 2) return null;
+  let t0 = Infinity, tMax = -Infinity, pos = false, neg = false;
+  const t = flows.map(([d, a])=>{ const ms = Date.parse(d + 'T00:00:00'); if(ms < t0) t0 = ms; if(ms > tMax) tMax = ms; if(a > 0) pos = true; if(a < 0) neg = true; return [ms, a]; });
+  if((tMax - t0) / 864e5 < 30 || !pos || !neg) return null;
+  const ys = t.map(([ms, a])=>[(ms - t0) / 864e5 / 365, a]);
+  const npv = r => { let s = 0; for(const [y, a] of ys) s += a / Math.pow(1 + r, y); return s; };
+  let r = 0.1;
+  for(let i = 0; i < 50; i++){
+    let f = 0, df = 0;
+    for(const [y, a] of ys){ const d = Math.pow(1 + r, y); f += a / d; df -= y * a / (d * (1 + r)); }
+    if(!isFinite(f) || !isFinite(df) || df === 0) break;
+    const nr = r - f / df;
+    if(!(nr > -0.9999) || !isFinite(nr)) break;
+    if(Math.abs(nr - r) < 1e-10){ if(Math.abs(npv(nr)) < 1e-6 * ys.reduce((m, [, a])=>Math.max(m, Math.abs(a)), 0)) return nr; break; }
+    r = nr;
+  }
+  let lo = -0.9999, hi = 1;
+  while(npv(hi) > 0 && hi < 1e6) hi *= 4;
+  const fl = npv(lo), fh = npv(hi);
+  if(!isFinite(fl) || !isFinite(fh) || fl * fh > 0) return null;
+  for(let i = 0; i < 200 && hi - lo > 1e-12; i++){
+    const m = (lo + hi) / 2, fm = npv(m);
+    if((fm > 0) === (fl > 0)) lo = m; else hi = m;
+  }
+  return (lo + hi) / 2;
+}
+// 對帳：要讓依交易算出的持有量等於 actual，該補什麼交易。
+// 少了 → 在這個幣第一筆交易前補一筆「轉入」（有超賣時不是單純相減，用二分搜尋）；多了 → 今天補一筆「轉出」
+function planRecon(txs, coin, actual, unitCost){
+  const list = txs.filter(t=>t.coin === coin);
+  const qtyWith = x => {
+    const st = calcTxs(x > 0 ? [{date:'0000-00-00', coin, type:'in', qty:x, price:0, fee:0}, ...list] : list)[coin];
+    return st ? st.qty : 0;
+  };
+  const base = qtyWith(0);
+  if(Math.abs(actual - base) <= Math.max(actual, base) * 1e-9 + 1e-12) return null;
+  if(actual < base) return {kind:'out', qty: +(base - actual).toPrecision(12), date: localDateStr(), price: 0, base};
+  const outQty = list.filter(t=>!txTypeOf(t).inc).reduce((sum, t)=>sum + t.qty, 0);
+  let lo = 0, hi = actual + outQty;
+  for(let i = 0; i < 80; i++){ const m = (lo + hi) / 2; if(qtyWith(m) < actual) lo = m; else hi = m; }
+  return {kind:'in', qty: +hi.toPrecision(12), date: list.length ? list[0].date : localDateStr(), price: unitCost > 0 ? unitCost : 0, base};
+}
+// 依計畫插入對帳交易（轉入排在該日期最前面，才會在第一筆交易之前）
+function insertReconTx(p, coin, plan, extra){
+  const tx = normalizeTx(Object.assign({date: plan.date, coin, type: plan.kind, qty: plan.qty, price: plan.price, fee: 0,
+    note: plan.kind === 'in' ? '期初持倉（對帳補足）' : '對帳調整'}, extra || {}));
+  if(!tx) return null;
+  if(plan.kind === 'in'){
+    const i = p.txs.findIndex(t=>t.date >= plan.date);
+    p.txs.splice(i < 0 ? p.txs.length : i, 0, tx);
+  }else p.txs.push(tx);
+  return tx;
+}
+function sortTxs(txs){ return txs.sort((a,b)=>a.date < b.date ? -1 : a.date > b.date ? 1 : 0); } // 穩定排序：同日保留輸入順序
+
+const STABLE_IDS = new Set(['tether','usd-coin','dai','first-digital-usd','true-usd','paypal-usd','binance-usd','ethena-usde']);
+
+function addDays(date, n){ const d = new Date(date + 'T00:00:00'); d.setDate(d.getDate() + n); return localDateStr(d); }
+
+// 某天的價格；當天沒有就往前找最多 7 天
+function priceOnDate(prices, date){
+  if(!prices) return null;
+  for(let i = 0; i < 8; i++){ const v = prices[i ? addDays(date, -i) : date]; if(v) return v; }
+  return null;
+}
+
+// 只買不賣：把新資金優先補給最低於目標的幣種（水位填補法），讓投入後的配置盡量接近目標
+function calcContribution(rows, total, amount){
+  const T = total + amount;
+  const items = rows.filter(r=>(r.target || 0) > 0 && r.twd > 0).map(r=>({r, need: T * r.target / 100 - r.vTWD}));
+  if(!items.length) return null;
+  const fill = lv => items.reduce((s,i)=>s + Math.max(0, i.need - lv), 0);
+  // 找水位 lv，使 Σ max(0, need - lv) = amount（fill 隨 lv 遞減，用二分搜尋）
+  let lo = Math.min(...items.map(i=>i.need)) - amount, hi = Math.max(...items.map(i=>i.need));
+  for(let k = 0; k < 100; k++){ const mid = (lo + hi) / 2; if(fill(mid) > amount) lo = mid; else hi = mid; }
+  return items.map(i=>({r: i.r, add: Math.max(0, i.need - hi)})).map(x=>({
+    ...x, qty: x.add / x.r.twd, after: (x.r.vTWD + x.add) / T * 100
+  }));
+}
+
+function pruneHistoryByDays(history, days){
+  if(!days) return history; // 0 = 全部
+  const today = new Date();
+  const cutoff = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+  cutoff.setDate(cutoff.getDate() - (days - 1));
+  return history.filter(h => new Date(h.date + 'T00:00:00') >= cutoff);
+}
+// 移除值為 0（或無效）的紀錄：多半是抓價失敗時誤存的
+function removeZeroHistory(history){ return history.filter(h => Number(h.value) > 0); }
+function sanitizeHistory(h){
+  if(!Array.isArray(h)) return [];
+  return h.filter(x=>x && /^\d{4}-\d{2}-\d{2}$/.test(x.date) && Number(x.value) > 0)
+          .map(x=>{
+            const e = {date:x.date, value:Number(x.value)};
+            if(Number(x.twd) > 0) e.twd = Number(x.twd);
+            if(x.cost !== undefined && x.cost !== null && isFinite(Number(x.cost)) && Number(x.cost) >= 0) e.cost = Number(x.cost);
+            if(x.est) e.est = true; // 從交易紀錄回推的
+            return e;
+          })
+          .sort((a,b)=>a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
+}
+
+// 時間加權報酬：pts = [{date, v, fx}]（v 為檢視幣別），inflows = Map(日期 → 台幣淨投入)
+// 每段報酬 r = V_t /（V_{t-1} + 這段期間的淨投入）− 1，假設資金在當天開始時進出；回傳每點的累計淨值指數（起點 = 1）
+function twrIndex(pts, inflows, isTWD){
+  const idx = [1];
+  let flowDays = 0;
+  const dates = [...inflows.keys()].sort();
+  let k = 0;
+  while(k < dates.length && dates[k] <= (pts[0] && pts[0].date)) k++; // 起點當天以前的進出已經在期初市值裡
+  for(let i = 1; i < pts.length; i++){
+    let f = 0;
+    while(k < dates.length && dates[k] <= pts[i].date){ const a = inflows.get(dates[k++]); if(a){ f += a; flowDays++; } }
+    if(!isTWD) f /= pts[i].fx;
+    const base = pts[i - 1].v + f;
+    const r = base > 0 && pts[i].v > 0 ? pts[i].v / base - 1 : 0;
+    idx.push(idx[i - 1] * (1 + r));
+  }
+  return {idx, flowDays};
+}
+// 最大回撤：series = 數值陣列，回傳 {dd（負數）, peak, low}（索引）
+function maxDrawdown(series){
+  let pk = 0, dd = 0, peak = null, low = null;
+  for(let i = 0; i < series.length; i++){
+    if(series[i] > series[pk]) pk = i;
+    const d = series[pk] > 0 ? (series[i] - series[pk]) / series[pk] : 0;
+    if(d < dd){ dd = d; peak = pk; low = i; }
+  }
+  return {dd, peak, low};
+}
+
+const STABLE_SYMS = new Set(['USDT','USDC','USD','DAI','FDUSD','TUSD','PYUSD','BUSD','USDG','USDE']);
+const isUsdQuote = q => /^USD/.test(q) || ['DAI','FDUSD','PYUSD','TUSD','BUSD'].includes(q); // 含 USDⓈ
+const FX_HIST_MIN = '2024-03-02'; // 歷史匯率資料最早的日期
+
+function parseCSV(text){
+  const rows = [];
+  let row = [], f = '', q = false;
+  for(let i = 0; i < text.length; i++){
+    const ch = text[i];
+    if(q){
+      if(ch === '"'){ if(text[i+1] === '"'){ f += '"'; i++; } else q = false; }
+      else f += ch;
+      continue;
+    }
+    if(ch === '"') q = true;
+    else if(ch === ','){ row.push(f); f = ''; }
+    else if(ch === '\n' || ch === '\r'){
+      if(ch === '\r' && text[i+1] === '\n') i++;
+      row.push(f); rows.push(row); row = []; f = '';
+    }
+    else f += ch;
+  }
+  if(f !== '' || row.length){ row.push(f); rows.push(row); }
+  return rows;
+}
+
+const impNum = s => { const v = parseFloat(s); return isFinite(v) ? v : 0; };
+// 回傳 {format, recs:[{src, time, date, sym, side, qty, priceUsd, feeUsd, kind}], sk, otherTypes}
+function parseOkxCsv(name, text){
+  const rows = parseCSV(text.replace(/\ufeff/g, ''));
+  let hi = -1, fmt = null;
+  for(let i = 0; i < Math.min(rows.length, 10); i++){
+    const r = rows[i].map(c=>c.trim());
+    if(r.includes('Trade ID')) throw new Error('這是「成交明細 Trade Details」，內容不完整，請改用「委託紀錄 Order History」或「交易帳單 Trading History」');
+    if(r.includes('Order ID') && r.includes('Avg. Filled Price')){ hi = i; fmt = 'order'; break; }
+    if(r.includes('Order id') && r.includes('Balance Change')){ hi = i; fmt = 'bill'; break; }
+    if(r.slice(0, 5).join(',').toLowerCase() === 'date,currency,amount,txid,status'){ hi = i; fmt = 'max'; break; }
+    if(r.includes('Date(UTC)') && (r.includes('Pair') || r.includes('Market'))){ hi = i; fmt = 'binance'; break; }
+    if(r.includes('UTC_Time') && r.includes('Operation') && r.includes('Coin') && r.includes('Change')){ hi = i; fmt = 'bnstmt'; break; }
+  }
+  if(hi < 0) throw new Error('看不出是哪種匯出檔（支援 OKX 的 Order History、Trading History、MAX 提領紀錄與 Binance 的成交紀錄、帳戶明細）');
+  const h = rows[hi].map(c=>c.trim());
+  const col = n => { const i = h.indexOf(n); if(i < 0) throw new Error(`缺少欄位「${n}」`); return i; };
+  const optCol = n => h.indexOf(n);
+  const data = rows.slice(hi + 1).filter(r=>r.length >= h.length - 1 && r.some(c=>c.trim()));
+  const res = fmt === 'order' ? parseOkxOrders(data, col) : fmt === 'bill' ? parseOkxBill(data, col, optCol) :
+              fmt === 'binance' ? parseBinanceTrades(data, h) : fmt === 'bnstmt' ? parseBinanceStatement(data, col) : parseMaxWithdrawals(data, col);
+  res.format = fmt;
+  return res;
+}
+function parseOkxOrders(data, col){
+  const iId = col('Order ID'), iTime = col('Order Time'), iInst = col('Instrument'), iSym = col('Symbol'), iSide = col('Side'),
+        iType = col('Order Type'), iOA = col('Order Amount'), iFil = col('Filled Amount'), iUnit = col('Amount Unit'),
+        iAvg = col('Avg. Filled Price'), iFee = col('Fee'), iFeeU = col('Fee Unit');
+  const recs = [], sk = {swap:0, quote:0, other:0, feeOther:0, fiat:0};
+  for(const r of data){
+    const filled = impNum(r[iFil]), price = impNum(r[iAvg]);
+    if(!(filled > 0)) continue; // 未成交、已取消
+    if(r[iInst].trim() !== 'Spot'){ sk.swap++; continue; }
+    const [base, quote] = r[iSym].trim().toUpperCase().split('-');
+    const side = r[iSide].trim().toLowerCase(), time = r[iTime].trim();
+    if(!base || !quote || !r[iType].trim() || (side !== 'buy' && side !== 'sell') || !(price > 0) || !/^\d{4}-\d{2}-\d{2}/.test(time)){ sk.other++; continue; }
+    if(!isUsdQuote(quote)){ sk.quote++; continue; }
+    const unit = r[iUnit].trim().toUpperCase(), oa = impNum(r[iOA]);
+    let gross = unit === quote ? filled / price : filled;
+    // 以計價幣金額下的市價單：成交數量被四捨五入到小數 4 位，用「金額 ÷ 均價」還原
+    if(unit !== quote && oa > 0 && oa !== filled && Math.abs(oa / price - filled) <= 1.0001e-4) gross = oa / price;
+    const fee = Math.max(0, -impNum(r[iFee])), feeU = r[iFeeU].trim().toUpperCase();
+    let feeBase = 0, feeUsd = 0;
+    if(fee > 0){
+      if(feeU === base){ feeBase = fee; feeUsd = fee * price; }
+      else if(isUsdQuote(feeU)) feeUsd = fee;
+      else sk.feeOther++;
+    }
+    // 買入的手續費從收到的幣扣、賣出要多付出被扣的幣
+    const qty = +(side === 'buy' ? gross - feeBase : gross + feeBase).toPrecision(12);
+    if(!(qty > 0)){ sk.other++; continue; }
+    const feeQ = fee > 0 && feeU !== base && isUsdQuote(feeU) ? fee : 0;
+    const quoteAmt = side === 'buy' ? -(gross * price + feeQ) : gross * price - feeQ; // 計價幣的增減
+    recs.push({src: 'okx:' + r[iId].trim(), time, date: time.slice(0, 10), sym: base, side, qty, priceUsd: price, feeUsd, kind: 'trade', ex: 'OKX', quote, quoteAmt});
+  }
+  return {recs, sk, otherTypes: {}};
+}
+function parseOkxBill(data, col, optCol){
+  const iId = col('id'), iOid = col('Order id'), iTime = col('Time'), iTT = col('Trade Type'), iSym = col('Symbol'),
+        iAmt = col('Amount'), iFP = col('Filled Price'), iFee = col('Fee'), iFeeU = col('Fee Unit'),
+        iBC = col('Balance Change'), iBU = col('Balance Unit');
+  const iFPU = optCol('Filled_price-USD'), iFeeUsd = optCol('Fee-USD');
+  const groups = new Map(), recs = [], sk = {swap:0, quote:0, other:0, feeOther:0, fiat:0}, otherTypes = {}, swapOrders = new Set();
+  for(const r of data){
+    const tt = r[iTT].trim(), time = r[iTime].trim();
+    if(!/^\d{4}-\d{2}-\d{2}/.test(time)){ sk.other++; continue; }
+    if(tt === 'Spot'){
+      const k = r[iOid].trim();
+      if(!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(r);
+    }else if(tt === 'Transfer'){
+      const coin = r[iBU].trim().toUpperCase(), bc = impNum(r[iBC]);
+      if(!coin || !bc) continue;
+      recs.push({src: 'okx-bill:' + r[iId].trim(), time, date: time.slice(0, 10), sym: coin, side: bc > 0 ? 'in' : 'out',
+                 qty: Math.abs(bc), priceUsd: 0, feeUsd: 0, kind: 'transfer', ex: 'OKX'});
+    }else if(/swap|futures|option|margin/i.test(tt)) swapOrders.add(r[iOid].trim());
+    else if(EARN_RE.test(tt) && impNum(r[iBC]) > 0 && r[iBU].trim()){
+      // 理財利息、質押收益、空投等：零成本的「空投/質押收益」
+      recs.push({src: 'okx-bill:' + r[iId].trim(), time, date: time.slice(0, 10), sym: r[iBU].trim().toUpperCase(), side: 'reward',
+                 qty: impNum(r[iBC]), priceUsd: 0, feeUsd: 0, kind: 'reward', ex: 'OKX', label: tt});
+    }
+    else otherTypes[tt || '?'] = (otherTypes[tt || '?'] || 0) + 1;
+  }
+  sk.swap = swapOrders.size;
+  for(const [oid, rows] of groups){
+    const [base, quote] = rows[0][iSym].trim().toUpperCase().split('-');
+    if(!base || !quote){ sk.other++; continue; }
+    if(!isUsdQuote(quote)){ sk.quote++; continue; }
+    let net = 0, amt = 0, val = 0, feeUsd = 0, qnet = 0, time = rows[0][iTime].trim();
+    for(const r of rows){
+      const t = r[iTime].trim(); if(t < time) time = t;
+      const fp = (iFPU >= 0 && impNum(r[iFPU])) || impNum(r[iFP]);
+      const bu = r[iBU].trim().toUpperCase();
+      if(bu === quote) qnet += impNum(r[iBC]);
+      if(bu === base){
+        net += impNum(r[iBC]);
+        const a = Math.abs(impNum(r[iAmt]));
+        amt += a; val += a * fp;
+      }
+      // 手續費用原始數量 × 成交價（與成交價同一基準）；其他幣付的才用 Fee-USD
+      const fr = Math.max(0, -impNum(r[iFee])), fu = r[iFeeU].trim().toUpperCase();
+      if(fr){
+        if(fu === base) feeUsd += fr * fp;
+        else if(isUsdQuote(fu)) feeUsd += fr;
+        else if(iFeeUsd >= 0 && impNum(r[iFeeUsd])) feeUsd += Math.abs(impNum(r[iFeeUsd]));
+        else sk.feeOther++;
+      }
+    }
+    const qty = +Math.abs(net).toPrecision(12);
+    if(!(qty > 0) || !(amt > 0) || !(val > 0)){ sk.other++; continue; }
+    recs.push({src: 'okx:' + oid, time, date: time.slice(0, 10), sym: base, side: net > 0 ? 'buy' : 'sell', qty, priceUsd: val / amt, feeUsd, kind: 'trade', ex: 'OKX', quote, quoteAmt: qnet});
+  }
+  return {recs, sk, otherTypes};
+}
+
+// MAX 提領紀錄（Date, Currency, Amount, Txid, Status）：只有出入金、沒有買賣。
+// 方向由使用者決定（預設：從 MAX 提到這個投資組合 = 轉入），台幣出金略過。
+function parseMaxWithdrawals(data, col){
+  const iDate = col('Date'), iCur = col('Currency'), iAmt = col('Amount'), iTx = col('Txid'), iSt = col('Status');
+  const recs = [], sk = {swap:0, quote:0, other:0, feeOther:0, fiat:0};
+  for(const r of data){
+    const st = r[iSt].trim().toLowerCase(), cur = r[iCur].trim().toUpperCase(), qty = impNum(r[iAmt]), time = r[iDate].trim();
+    if(st && st !== 'done'){ sk.other++; continue; }
+    if(cur === 'TWD'){ sk.fiat++; continue; }
+    if(!cur || !(qty > 0) || !/^\d{4}-\d{2}-\d{2}/.test(time)){ sk.other++; continue; }
+    const txid = r[iTx].trim();
+    recs.push({src: 'max:' + (txid || `${time}|${cur}|${qty}`), time: time.slice(0, 19), date: time.slice(0, 10), sym: cur,
+               side: 'in', qty, priceUsd: 0, feeUsd: 0, kind: 'max', ex: 'MAX'});
+  }
+  return {recs, sk, otherTypes: {}};
+}
+// Binance 現貨成交紀錄（Trade History）：
+//  新版 Date(UTC), Pair, Side, Price, Executed, Amount, Fee（數量欄位帶單位，例如 0.001BTC）
+//  舊版 Date(UTC), Market, Type, Price, Amount, Total, Fee, Fee Coin
+// 時間是 UTC，轉成本地時間；沒有訂單編號，用內容組出來源代碼去除重複。
+const BN_QUOTES = ['FDUSD','USDT','USDC','TUSD','BUSD','DAI','USD'];
+// 「0.001BTC」→ [0.001, 'BTC']；hint 是交易對拆出來的代號（處理 1INCH 這種開頭是數字的代號）
+function splitUnit(v, hint){
+  const x = String(v || '').trim().replace(/,/g, '');
+  if(hint && x.toUpperCase().endsWith(hint)) return [parseFloat(x.slice(0, -hint.length)), hint];
+  const m = x.match(/^(-?[\d.]+)\s*([A-Za-z][A-Za-z0-9]*)?$/);
+  return m ? [parseFloat(m[1]), (m[2] || '').toUpperCase()] : [NaN, ''];
+}
+// 非美元的常見計價幣：拆得出來才會正確歸到「非美元計價」略過（舊版匯出檔的數量沒有單位可以判斷）
+const BN_OTHER_QUOTES = ['BTC','ETH','BNB','EUR','TRY','BRL','JPY','GBP','AUD','TWD','XRP','DOGE','SOL'];
+function splitPair(pair){
+  const x = String(pair || '').toUpperCase().replace(/[-_/\s]/g, '');
+  for(const q of [...BN_QUOTES, ...BN_OTHER_QUOTES]) if(x.endsWith(q) && x.length > q.length) return [x.slice(0, -q.length), q];
+  return [x, ''];
+}
+function utcToLocal(s){
+  let x = String(s).trim();
+  if(/^\d{2}-\d{2}-\d{2}[ T]/.test(x)) x = '20' + x; // 兩位數年份
+  const d = new Date(x.replace(' ', 'T') + 'Z');
+  if(isNaN(d)) return null;
+  const z = n => String(n).padStart(2, '0');
+  return `${localDateStr(d)} ${z(d.getHours())}:${z(d.getMinutes())}:${z(d.getSeconds())}`;
+}
+function parseBinanceTrades(data, h){
+  const ix = n => h.indexOf(n);
+  const iDate = ix('Date(UTC)'), iPair = ix('Pair') >= 0 ? ix('Pair') : ix('Market'), iSide = ix('Side') >= 0 ? ix('Side') : ix('Type'),
+        iExec = ix('Executed'), iAmt = ix('Amount'), iTotal = ix('Total'), iFee = ix('Fee'), iFeeCoin = ix('Fee Coin');
+  if(iSide < 0 || iAmt < 0 || (iExec < 0 && iTotal < 0)) throw new Error('Binance 檔案缺少必要欄位');
+  const recs = [], sk = {swap:0, quote:0, other:0, feeOther:0, fiat:0}, seenKey = {};
+  for(const r of data){
+    const time = utcToLocal(r[iDate]), side = String(r[iSide]).trim().toLowerCase();
+    let [base, quote] = splitPair(r[iPair]);
+    let qty, quoteTotal;
+    if(iExec >= 0){
+      const [q, qu] = splitUnit(r[iExec], base), [a, au] = splitUnit(r[iAmt], quote);
+      qty = q; quoteTotal = a;
+      if(qu) base = qu;
+      if(au) quote = au;
+    }else{ qty = parseFloat(r[iAmt]); quoteTotal = parseFloat(r[iTotal]); }
+    if(!time || (side !== 'buy' && side !== 'sell') || !(qty > 0) || !(quoteTotal > 0) || !base || !quote){ sk.other++; continue; }
+    if(!isUsdQuote(quote)){ sk.quote++; continue; }
+    let fee, feeU;
+    if(iFeeCoin >= 0){ fee = parseFloat(r[iFee]); feeU = String(r[iFeeCoin]).trim().toUpperCase(); }
+    else [fee, feeU] = splitUnit(r[iFee], [base, quote, 'BNB'].find(u=>String(r[iFee]).toUpperCase().trim().endsWith(u)));
+    if(!(fee > 0)) fee = 0;
+    const price = quoteTotal / qty;
+    let feeBase = 0, feeUsd = 0, feeQ = 0;
+    if(fee > 0){
+      if(feeU === base){ feeBase = fee; feeUsd = fee * price; }
+      else if(isUsdQuote(feeU)){ feeUsd = fee; feeQ = fee; }
+      else sk.feeOther++; // 例如用 BNB 付手續費
+    }
+    const net = +(side === 'buy' ? qty - feeBase : qty + feeBase).toPrecision(12);
+    if(!(net > 0)){ sk.other++; continue; }
+    const key = [r[iDate], r[iPair], side, r[iExec >= 0 ? iExec : iAmt], quoteTotal].join('|').trim();
+    seenKey[key] = (seenKey[key] || 0) + 1; // 同一秒、同內容的多筆成交
+    recs.push({src: 'binance:' + key + '#' + seenKey[key], time, date: time.slice(0, 10), sym: base, side, qty: net, priceUsd: price, feeUsd,
+               kind: 'trade', ex: 'Binance', quote, quoteAmt: side === 'buy' ? -(quoteTotal + feeQ) : quoteTotal - feeQ});
+  }
+  return {recs, sk, otherTypes: {}};
+}
+// 收益類（理財利息、質押、空投、返佣…）；申購、贖回只是帳戶間搬移，不算
+const EARN_RE = /interest|reward|distribution|airdrop|staking|launchpool|launchpad|megadrop|hodler|rebate|commission|kickback|bonus|cashback|dividend|收益|利息|空投|質押|獎勵|返佣/i;
+const EARN_INTERNAL_RE = /subscription|redemption|redeem|purchase|subscribe|transfer|申購|贖回|劃轉/i;
+const FIAT_SYMS = new Set(['TWD','USD','EUR','JPY','GBP','AUD','KRW','HKD','SGD','CNY','TRY','BRL','RUB','NGN','UAH','IDR','VND','PHP','INR','ARS','MXN','ZAR','PLN','CAD','CHF']);
+// Binance 帳戶明細（Transaction History）：User_ID, UTC_Time, Account, Operation, Coin, Change, Remark
+// 收益 → 空投/質押收益；充值/提領 → 資金劃轉（選了才匯入）；買賣請用成交紀錄；理財申購/贖回等內部搬移略過
+function parseBinanceStatement(data, col){
+  const iTime = col('UTC_Time'), iAcc = col('Account'), iOp = col('Operation'), iCoin = col('Coin'), iCh = col('Change');
+  const recs = [], sk = {swap:0, quote:0, other:0, feeOther:0, fiat:0, internal:0, trade:0}, otherTypes = {}, seenKey = {};
+  for(const r of data){
+    const op = String(r[iOp] || '').trim(), coin = String(r[iCoin] || '').trim().toUpperCase(), ch = impNum(r[iCh]);
+    const time = utcToLocal(r[iTime]);
+    if(!time || !coin || !ch){ sk.other++; continue; }
+    let kind = null, side = null;
+    if(/^(deposit|withdraw|withdrawal)$/i.test(op)){ kind = 'transfer'; side = ch > 0 ? 'in' : 'out'; }
+    else if(EARN_INTERNAL_RE.test(op)){ sk.internal++; continue; }
+    else if(EARN_RE.test(op)){ if(ch < 0){ sk.internal++; continue; } kind = 'reward'; side = 'reward'; }
+    else if(/buy|sell|transaction|trade|fee|convert|exchange|otc|spend|revenue|sold/i.test(op)){ sk.trade++; continue; }
+    else { otherTypes[op || '?'] = (otherTypes[op || '?'] || 0) + 1; continue; }
+    if(FIAT_SYMS.has(coin)){ sk.fiat++; continue; }
+    const key = [r[iTime], r[iAcc], op, coin, r[iCh]].map(x=>String(x).trim()).join('|');
+    seenKey[key] = (seenKey[key] || 0) + 1;
+    recs.push({src: 'bnstmt:' + key + '#' + seenKey[key], time, date: time.slice(0, 10), sym: coin, side, qty: Math.abs(ch),
+               priceUsd: 0, feeUsd: 0, kind, ex: 'Binance', label: op});
+  }
+  return {recs, sk, otherTypes};
+}
+const IMP_FMT_LABEL = {bill: 'OKX 交易帳單', order: 'OKX 委託紀錄', max: 'MAX 提領紀錄', binance: 'Binance 成交紀錄', bnstmt: 'Binance 帳戶明細'};
+
+function csvCell(v){
+  if(v === null || v === undefined) return '';
+  if(typeof v === 'number') return isFinite(v) ? String(v) : '';
+  let s = String(v);
+  if(/^[=+\-@\t\r]/.test(s)) s = "'" + s; // 避免 Excel 把文字當公式執行
+  return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+const r2 = v => v === null || v === undefined ? null : Math.round(v * 100) / 100;
+const r8 = v => v === null || v === undefined ? null : +Number(v).toPrecision(12);
+
+
+/* ================= 台灣報稅輔助 ================= */
+// 個人出售虛擬貨幣的所得一般視為「財產交易所得」：
+//  - 境外（海外交易所）→ 海外所得，全戶全年合計達 100 萬才計入基本所得額（最低稅負制），同年度的海外財產交易損失可以互抵
+//  - 境內（台灣交易所）→ 併入綜合所得稅申報
+// 下面只是整理數字的工具，門檻、免稅額、稅率都可以改，請以財政部最新規定為準。
+const TAX_DEFAULTS = {threshold: 1000000, exemption: 7500000, rate: 0.2};
+const TAX_REGIONS = {overseas: '境外（海外交易所／錢包）', domestic: '境內（台灣交易所）'};
+// items = [{pf: {name, region}, stats: {幣種: txStat}}] → 指定年度的處分明細與依境內外的彙總
+function taxYearReport(items, year){
+  const rows = [], sum = {};
+  for(const r of Object.keys(TAX_REGIONS)) sum[r] = {count: 0, proceeds: 0, cost: 0, fee: 0, gain: 0, loss: 0, net: 0};
+  for(const {pf, stats} of items){
+    const region = TAX_REGIONS[pf.region] ? pf.region : 'overseas';
+    for(const [coin, s] of Object.entries(stats)){
+      for(const x of s.sales){
+        if(x.date.slice(0, 4) !== String(year)) continue;
+        rows.push({pf: pf.name, region, coin, ...x});
+        const a = sum[region];
+        a.count++; a.proceeds += x.proceeds; a.cost += x.cost; a.fee += x.fee; a.net += x.realized;
+        if(x.realized >= 0) a.gain += x.realized; else a.loss -= x.realized;
+      }
+    }
+  }
+  rows.sort((a, b)=>a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
+  return {rows, sum};
+}
+// 有處分紀錄的年度（新到舊）
+function taxYears(items){
+  const ys = new Set();
+  for(const {stats} of items) for(const s of Object.values(stats)) for(const x of s.sales) ys.add(x.date.slice(0, 4));
+  return [...ys].sort().reverse();
+}
+// 最低稅負制試算：overseasNet = 全戶海外所得（虧損以 0 計）；netIncome = 綜合所得淨額；regularTax = 一般所得稅額
+function amtEstimate({overseasNet = 0, netIncome = 0, regularTax = 0, threshold = TAX_DEFAULTS.threshold, exemption = TAX_DEFAULTS.exemption, rate = TAX_DEFAULTS.rate} = {}){
+  const overseas = Math.max(0, overseasNet);
+  const included = overseas >= threshold ? overseas : 0;
+  const basic = Math.max(0, netIncome) + included;
+  const basicTax = Math.max(0, (basic - exemption) * rate);
+  return {overseas, included, basic, basicTax, due: Math.max(0, basicTax - Math.max(0, regularTax))};
+}
+
+/* ================= 標籤（策略分類） ================= */
+// items = [{txs, stats}] → [{tag, count, invested, proceeds, realized, sells}]；沒有標籤的歸在 ''
+function tagReport(items){
+  const by = new Map();
+  const get = tag => by.get(tag) || by.set(tag, {tag, count: 0, invested: 0, proceeds: 0, realized: 0, sells: 0}).get(tag);
+  for(const {txs, stats} of items){
+    for(const t of txs){
+      const a = get(t.tag || '');
+      a.count++;
+      if(t.type === 'buy' || t.type === 'in') a.invested += t.qty * t.price + t.fee;
+    }
+    for(const s of Object.values(stats)) for(const x of s.sales){
+      const a = get(x.tag || '');
+      a.realized += x.realized;
+      if(x.type === 'sell'){ a.sells++; a.proceeds += x.proceeds - x.fee; }
+    }
+  }
+  return [...by.values()].sort((a, b)=>(a.tag === '') - (b.tag === '') || b.count - a.count || a.tag.localeCompare(b.tag));
+}
+
+/* ================= 風險指標 ================= */
+// 每日報酬：vals[i] / vals[i-1] − 1（前一天 ≤ 0 的略過）
+function dailyReturns(vals){
+  const out = [];
+  for(let i = 1; i < vals.length; i++) if(vals[i - 1] > 0 && vals[i] > 0) out.push(vals[i] / vals[i - 1] - 1);
+  return out;
+}
+const mean = a => a.length ? a.reduce((s, x)=>s + x, 0) / a.length : 0;
+function stdev(a){ if(a.length < 2) return 0; const m = mean(a); return Math.sqrt(a.reduce((s, x)=>s + (x - m) ** 2, 0) / (a.length - 1)); }
+// 年化：加密貨幣 365 天都在交易；rf = 年化無風險利率（小數）
+function riskStats(rets, rf = 0, periods = 365){
+  const n = rets.length;
+  if(n < 2) return null;
+  const m = mean(rets), sd = stdev(rets);
+  const down = Math.sqrt(rets.reduce((s, x)=>s + Math.min(0, x) ** 2, 0) / n);
+  const growth = rets.reduce((g, x)=>g * (1 + x), 1);
+  const annRet = Math.pow(growth, periods / n) - 1;
+  const vol = sd * Math.sqrt(periods);
+  const excess = m * periods - rf;
+  return {n, mean: m, vol, annRet, total: growth - 1,
+          sharpe: vol > 0 ? excess / vol : null,
+          sortino: down > 0 ? excess / (down * Math.sqrt(periods)) : null,
+          best: Math.max(...rets), worst: Math.min(...rets)};
+}
+function correlation(a, b){
+  const n = Math.min(a.length, b.length);
+  if(n < 3) return null;
+  const ma = mean(a.slice(0, n)), mb = mean(b.slice(0, n));
+  let sab = 0, saa = 0, sbb = 0;
+  for(let i = 0; i < n; i++){ const x = a[i] - ma, y = b[i] - mb; sab += x * y; saa += x * x; sbb += y * y; }
+  return saa > 0 && sbb > 0 ? sab / Math.sqrt(saa * sbb) : null;
+}
+// beta：資產報酬對市場（例如 BTC）報酬的敏感度
+function beta(r, rm){
+  const n = Math.min(r.length, rm.length);
+  if(n < 3) return null;
+  const a = r.slice(0, n), b = rm.slice(0, n), ma = mean(a), mb = mean(b);
+  let cov = 0, v = 0;
+  for(let i = 0; i < n; i++){ cov += (a[i] - ma) * (b[i] - mb); v += (b[i] - mb) ** 2; }
+  return v > 0 ? cov / v : null;
+}
+// px = {id: {日期: 價格}}：只取每個幣都有價格的日子，回傳 {dates, rets: {id: [每日報酬]}}
+function alignedReturns(px, dates){
+  const ids = Object.keys(px);
+  const ok = dates.filter(d=>ids.every(id=>px[id][d] > 0));
+  const rets = {};
+  for(const id of ids) rets[id] = dailyReturns(ok.map(d=>px[id][d]));
+  return {dates: ok, rets};
+}
+
+/* ================= 再平衡回測 ================= */
+// px = {id: {日期: 價格}}、dates = 依序的日期、weights = {id: 比例（合計 1）}
+// opts.mode：none 買入持有、monthly／quarterly／yearly 定期、threshold 任一幣偏離超過 opts.threshold（小數）時
+// opts.feeRate：每次再平衡買賣金額的手續費率。缺價格的日子沿用前一天價格；從每個幣都有價格的第一天開始。
+function backtestRebalance(px, dates, weights, opts = {}){
+  const ids = Object.keys(weights).filter(id=>weights[id] > 0);
+  const wsum = ids.reduce((s, id)=>s + weights[id], 0);
+  if(!ids.length || !(wsum > 0)) return null;
+  const w = Object.fromEntries(ids.map(id=>[id, weights[id] / wsum]));
+  const start = dates.findIndex(d=>ids.every(id=>px[id] && px[id][d] > 0));
+  if(start < 0) return null;
+  const mode = opts.mode || 'none', feeRate = opts.feeRate || 0, th = opts.threshold || 0.05, v0 = opts.initial || 100;
+  const last = {};
+  for(const id of ids) last[id] = px[id][dates[start]];
+  const units = {};
+  for(const id of ids) units[id] = v0 * w[id] / last[id];
+  const period = d => mode === 'monthly' ? d.slice(0, 7) : mode === 'quarterly' ? d.slice(0, 4) + 'Q' + Math.floor((Number(d.slice(5, 7)) - 1) / 3) : d.slice(0, 4);
+  const out = [], outDates = [];
+  let rebalances = 0, fees = 0, prevKey = period(dates[start]);
+  for(let i = start; i < dates.length; i++){
+    const d = dates[i];
+    for(const id of ids){ const p = px[id][d]; if(p > 0) last[id] = p; }
+    let v = ids.reduce((s, id)=>s + units[id] * last[id], 0);
+    if(i > start && mode !== 'none'){
+      let go = false;
+      if(mode === 'threshold') go = ids.some(id=>Math.abs(units[id] * last[id] / v - w[id]) > th);
+      else{ const k = period(d); go = k !== prevKey; prevKey = k; }
+      if(go){
+        const traded = ids.reduce((s, id)=>s + Math.abs(v * w[id] - units[id] * last[id]), 0);
+        const fee = traded * feeRate;
+        v -= fee; fees += fee; rebalances++;
+        for(const id of ids) units[id] = v * w[id] / last[id];
+      }
+    }
+    out.push(v); outDates.push(d);
+  }
+  return {dates: outDates, values: out, rebalances, fees, final: out[out.length - 1], initial: v0};
+}
+
+/* ================= 定期定額排程 ================= */
+// plan = {id, pfId, coin, amount（每期台幣）, day（每月幾號，1–28）, feePct, active, lastDone:'YYYY-MM', start:'YYYY-MM-DD'}
+function dcaDayOf(plan, ym){ return `${ym}-${String(Math.min(28, Math.max(1, Math.round(Number(plan.day) || 1)))).padStart(2, '0')}`; }
+// 今天到期（本月的扣款日已到、本月還沒處理）時回傳本月的扣款日期，否則 null
+function dcaDue(plan, today){
+  if(!plan || !plan.active || !(plan.amount > 0)) return null;
+  const ym = today.slice(0, 7), due = dcaDayOf(plan, ym);
+  if((plan.lastDone || '') >= ym || today < due || (plan.start && due < plan.start)) return null;
+  return due;
+}
+// 下一次扣款日（已到期未處理時就是本月的扣款日）
+function nextYm(ym){ const [y, m] = ym.split('-').map(Number); return m === 12 ? `${y + 1}-01` : `${y}-${String(m + 1).padStart(2, '0')}`; }
+function dcaNext(plan, today){
+  const due = dcaDue(plan, today);
+  if(due) return due;
+  let ym = today.slice(0, 7);
+  for(let i = 0; i < 60; i++, ym = nextYm(ym)){
+    const d = dcaDayOf(plan, ym);
+    if(d >= today && (plan.lastDone || '') < ym && (!plan.start || d >= plan.start)) return d;
+  }
+  return null;
+}
+// 用目前台幣價格換成數量（手續費從投入金額裡扣）
+function dcaTx(plan, price, date){
+  if(!(price > 0) || !(plan.amount > 0)) return null;
+  const fee = plan.amount * (Number(plan.feePct) || 0) / 100;
+  return {date, coin: plan.coin, type: 'buy', qty: +((plan.amount - fee) / price).toPrecision(12), price, fee: +fee.toFixed(2), note: '定期定額', tag: plan.tag || ''};
+}
+
+/* ================= 交易所 API 與鏈上餘額 ================= */
+const toHex = u8 => Array.from(u8, b=>b.toString(16).padStart(2, '0')).join('');
+function toB64(u8){ let x = ''; for(let i = 0; i < u8.length; i++) x += String.fromCharCode(u8[i]); return btoa(x); }
+async function hmacSha256(secret, msg){
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey('raw', enc.encode(secret), {name: 'HMAC', hash: 'SHA-256'}, false, ['sign']);
+  return new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode(msg)));
+}
+// OKX：base64(HMAC-SHA256(timestamp + method + requestPath + body))
+async function okxSign(secret, ts, method, path, body = ''){ return toB64(await hmacSha256(secret, ts + method.toUpperCase() + path + body)); }
+// Binance：hex(HMAC-SHA256(query string))
+async function binanceSign(secret, query){ return toHex(await hmacSha256(secret, query)); }
+// 回傳 {代號: 數量}（合計各帳戶），數量 ≤ 0 的略過
+function addBal(out, sym, v){ sym = String(sym || '').toUpperCase(); v = Number(v); if(sym && v > 0) out[sym] = (out[sym] || 0) + v; return out; }
+// OKX：交易帳戶 /api/v5/account/balance、資金帳戶 /api/v5/asset/balances、活期簡單賺幣 /api/v5/finance/savings/balance
+function parseOkxBalances({trading, funding, savings} = {}){
+  const out = {};
+  for(const a of (trading && trading.data) || []) for(const d of a.details || []) addBal(out, d.ccy, d.cashBal !== undefined ? d.cashBal : d.eq);
+  for(const d of (funding && funding.data) || []) addBal(out, d.ccy, d.bal);
+  for(const d of (savings && savings.data) || []) addBal(out, d.ccy, d.amt);
+  return out;
+}
+// Binance：現貨 /api/v3/account（free + locked）、資金帳戶 /sapi/v1/asset/get-funding-asset、活期理財 /sapi/v1/simple-earn/flexible/position
+function parseBinanceBalances({spot, funding, earn} = {}){
+  const out = {};
+  for(const b of (spot && spot.balances) || []) addBal(out, b.asset, Number(b.free) + Number(b.locked));
+  for(const b of Array.isArray(funding) ? funding : []) addBal(out, b.asset, Number(b.free) + Number(b.locked || 0) + Number(b.freeze || 0));
+  for(const r of (earn && earn.rows) || []) addBal(out, r.asset, r.totalAmount);
+  // Binance 理財的代號有時是 LD 開頭（LDBTC = 活期 BTC）
+  for(const k of Object.keys(out)) if(/^LD[A-Z0-9]{2,}$/.test(k) && !['LDO'].includes(k)){ addBal(out, k.slice(2), out[k]); delete out[k]; }
+  return out;
+}
+// 鏈上餘額
+const WALLET_CHAINS = {
+  btc: {label: 'Bitcoin', coin: 'bitcoin', sym: 'BTC', re: /^(bc1[02-9ac-hj-np-z]{11,71}|[13][1-9A-HJ-NP-Za-km-z]{25,34})$/},
+  eth: {label: 'Ethereum', coin: 'ethereum', sym: 'ETH', re: /^0x[0-9a-fA-F]{40}$/},
+  sol: {label: 'Solana', coin: 'solana', sym: 'SOL', re: /^[1-9A-HJ-NP-Za-km-z]{32,44}$/}
+};
+function walletAddrOk(chain, addr){ const c = WALLET_CHAINS[chain]; return !!c && c.re.test(String(addr || '').trim()); }
+// mempool.space /api/address/{addr}：已確認 + 未確認，單位 sat
+function parseMempoolAddr(j){
+  if(!j || !j.chain_stats) return null;
+  const c = j.chain_stats, m = j.mempool_stats || {};
+  return ((c.funded_txo_sum - c.spent_txo_sum) + ((m.funded_txo_sum || 0) - (m.spent_txo_sum || 0))) / 1e8;
+}
+// JSON-RPC eth_getBalance 的十六進位 wei → ETH
+function weiHexToEth(hex){
+  if(typeof hex !== 'string' || !/^0x[0-9a-f]*$/i.test(hex)) return null;
+  const w = BigInt(hex === '0x' ? '0x0' : hex), unit = 10n ** 18n;
+  return Number(w / unit) + Number(w % unit) / 1e18;
+}
+// Solana getBalance：{result: {value: lamports}}
+function lamportsToSol(j){ const v = j && j.result && j.result.value; return typeof v === 'number' ? v / 1e9 : null; }

@@ -1,14 +1,12 @@
 // 自動化測試：node tests/run-tests.js
-// 把 index.html 的主程式放進 Node 的 vm 執行（DOM、網路、計時器都是假的），測計算與解析函式。
+// 把 calc.js（計算核心）和 app.js（主程式）放進 Node 的 vm 執行（DOM、網路、計時器都是假的），測計算與解析函式。
 // 不需要安裝任何套件；時區固定為台北，讓 UTC 換算的結果固定。
 process.env.TZ = 'Asia/Taipei';
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
-const m = html.match(/<script type="text\/plain" id="app-main">([\s\S]*?)<\/script>/);
-if(!m){ console.error('找不到主程式 <script id="app-main">'); process.exit(1); }
+const src = f => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
 
 // 任何屬性、任何呼叫都回傳自己的假物件（給 DOM、Chart 用）
 function stub(){
@@ -55,20 +53,20 @@ const ctx = {
   setTimeout: () => 0, clearTimeout(){}, setInterval: () => 0, clearInterval(){},
   addEventListener(){}, innerWidth: 1200,
   Blob: function(){}, URL: {createObjectURL: () => '', revokeObjectURL(){}},
-  TextDecoder, TextEncoder, crypto: globalThis.crypto,
+  TextDecoder, TextEncoder, crypto: globalThis.crypto, btoa, atob,
   Intl, Date, Math, JSON
 };
 ctx.window = ctx; ctx.globalThis = ctx; ctx.self = ctx;
 vm.createContext(ctx);
-vm.runInContext(m[1], ctx, {filename: 'app-main.js'});
+vm.runInContext(src('calc.js'), ctx, {filename: 'calc.js'});
+vm.runInContext(src('app.js'), ctx, {filename: 'app.js'});
 const run = code => vm.runInContext(code, ctx);
 
-// ---------- 小型測試框架 ----------
+// ---------- 小型測試框架（支援 async 測試，依序執行） ----------
 let pass = 0, fail = 0;
-function test(name, fn){
-  try{ fn(); pass++; console.log('  ✓ ' + name); }
-  catch(e){ fail++; console.log('  ✗ ' + name + '\n      ' + (e && e.message || e)); }
-}
+const queue = [];
+function test(name, fn){ queue.push([name, fn]); }
+function section(title){ queue.push([null, title]); }
 function eq(a, b, msg){
   if(JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${msg || ''} 預期 ${JSON.stringify(b)}，實際 ${JSON.stringify(a)}`);
 }
@@ -82,7 +80,7 @@ function setPortfolio(p){
   run(`portfolios = [normalizePortfolio(${JSON.stringify(p)})]; activePf = portfolios[0].id;`);
 }
 
-console.log('交易計算');
+section('交易計算');
 test('平均成本法：買兩次、賣一次', ()=>{
   const r = run(`calcTxs([
     {date:'2024-01-01', coin:'bitcoin', type:'buy', qty:1, price:100, fee:0},
@@ -133,7 +131,7 @@ test('normalizeTx：不需要單價的類型強制為 0', ()=>{
   eq(run(`normalizeTx({date:'2024/01/01', coin:'x', type:'buy', qty:1, price:1})`), null);
 });
 
-console.log('報酬與回撤');
+section('報酬與回撤');
 test('時間加權報酬：扣除期間投入的資金', ()=>{
   // 第 2 天投入 100：220 /（100 + 100）= +10%；第 3 天 230/220
   const r = run(`twrIndex([{date:'2024-01-01', v:100, fx:30}, {date:'2024-01-02', v:220, fx:30}, {date:'2024-01-03', v:230, fx:30}],
@@ -159,7 +157,7 @@ test('最大回撤', ()=>{
   eq(run(`maxDrawdown([1, 2, 3]).dd`), 0);
 });
 
-console.log('提醒');
+section('提醒');
 test('總資產 24h 漲跌 %', ()=>{
   setPortfolio({id:'t', name:'t', cryptos:['bitcoin', 'ethereum'], holding:{bitcoin:1, ethereum:10}, cost:{}, target:{}, txs:[]});
   // BTC 現在 110（+10%，昨天 100）、ETH 現在 9 × 10 = 90（−10%，昨天 100）→ 200 / 200 = 0%
@@ -193,7 +191,7 @@ test('價格提醒（≥）', ()=>{
   ok(!run(`priceAlerts[0].active`));
 });
 
-console.log('匯入解析');
+section('匯入解析');
 const parse = (text) => run(`parseOkxCsv('t.csv', ${JSON.stringify(text)})`);
 test('OKX 委託紀錄：市價單以金額還原數量、手續費扣幣', ()=>{
   const csv = '\ufeffOrder ID,Order Time,Instrument,Symbol,Side,Order Type,Order Amount,Filled Amount,Amount Unit,Avg. Filled Price,Fee,Fee Unit\n' +
@@ -255,7 +253,7 @@ test('成交明細 Trade Details 會被拒絕', ()=>{
   ok(/成交明細/.test(msg));
 });
 
-console.log('其他');
+section('其他');
 test('CSV 防公式注入', ()=>{
   eq(run(`csvCell('=SUM(A1)')`), "'=SUM(A1)");
   eq(run(`csvCell('a,b')`), '"a,b"');
@@ -273,5 +271,14 @@ test('CSV 解析：引號、逗號、換行', ()=>{
   eq(run(`parseCSV('a,"b,""c""",d\\r\\n1,"x\\ny",3')`), [['a', 'b,"c"', 'd'], ['1', 'x\ny', '3']]);
 });
 
-console.log(`\n${pass} 通過，${fail} 失敗`);
-process.exit(fail ? 1 : 0);
+require('./more-tests.js')({test, section, run, eq, near, ok, setPortfolio});
+
+(async()=>{
+  for(const [name, fn] of queue){
+    if(name === null){ console.log(fn); continue; }
+    try{ await fn(); pass++; console.log('  ✓ ' + name); }
+    catch(e){ fail++; console.log('  ✗ ' + name + '\n      ' + (e && e.message || e)); }
+  }
+  console.log(`\n${pass} 通過，${fail} 失敗`);
+  process.exit(fail ? 1 : 0);
+})();
