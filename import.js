@@ -162,7 +162,7 @@ async function onImportFiles(files){
     }
     if(unknown.length && !parsed.length){
       const u = unknown[0];
-      impState = {pfId: p.id, busy: null, mapping: {name: u.name, header: u.header, rows: u.rows, sig: u.sig, m: guessGenericMap(u.header),
+      impState = {pfId: p.id, busy: null, mapping: {name: u.name, header: u.header, rows: u.rows, sig: u.sig, m: guessGenericMap(u.header, u.rows),
                   others: unknown.slice(1).filter(x=>x.sig === u.sig)}, errors: [...errors, ...unknown.slice(1).filter(x=>x.sig !== u.sig).map(x=>`${x.name}：格式不同，請另外匯入`)]};
       renderImportPanel();
       return;
@@ -243,6 +243,7 @@ function renderMappingPanel(s){
       </tbody></table></div>`;
   }catch(e){ err = e.message; }
   $('tx-import-panel').innerHTML = `<div class="sub-title">自訂欄位匯入到「${esc(p ? p.name : '')}」</div>
+    ${m.preset ? `<div style="font-size:13px;">已套用「<b>${esc(m.preset)}</b>」的預設欄位（依公開資料整理，請確認下方預覽是否正確）。</div>` : ''}
     <div class="muted" style="font-size:13px;">「${esc(g.name)}」不是內建支援的格式（${g.rows.length} 列${g.others.length ? `，另有 ${g.others.length} 個同格式檔案` : ''}）。請指定每個欄位對應哪一欄；設定會依標題記住，下次同格式的檔案直接套用。</div>
     ${s.errors && s.errors.length ? `<div class="warn" style="font-size:13px;">${s.errors.map(esc).join('<br>')}</div>` : ''}
     <div class="imp-opts kv-grid">
@@ -490,6 +491,7 @@ async function confirmImport(){
   if(!confirm(`要把 ${recs.length} 筆紀錄（整理成 ${newTxs.length} 筆交易）匯入「${p.name}」嗎？${fxNote}${reconNote}${valNote}\n\n匯入後可以按「復原上次匯入」整批撤銷。`)){
     renderImportPanel(); return;
   }
+  takeSnapshot(`匯入到「${p.name}」前`);
   const snap = JSON.stringify(p);
   const added = [...new Set(newTxs.map(t=>t.coin))].filter(id=>!p.cryptos.includes(id));
   p.txs.push(...newTxs);
@@ -551,6 +553,7 @@ function undoLastImport(){
   const rm = p.txs.filter(t=>t.batch === li.batch);
   if(!rm.length){ removeJSON('last_import'); renderTxSection(); return; }
   if(!confirm(`確定撤銷上次匯入的 ${rm.length} 筆交易？`)) return;
+  takeSnapshot('撤銷匯入前');
   p.txs = p.txs.filter(t=>t.batch !== li.batch);
   for(const c of new Set(rm.map(t=>t.coin))){
     if(p.txs.some(t=>t.coin === c)) continue;

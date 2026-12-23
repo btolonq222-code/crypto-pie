@@ -21,7 +21,7 @@
   </script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3"></script>
   <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-datalabels@2.2.0"></script>
-  <link rel="stylesheet" href="app.css?v=5">
+  <link rel="stylesheet" href="app.css?v=6">
 </head>
 <body>
   <div class="container">
@@ -72,6 +72,12 @@
       ※ 每天會自動下載一次備份，檔名格式：crypto_assets_YYYY-MM-DD.json，請定期刪除「下載」資料夾裡的舊備份。
     </div>
     <div class="muted" id="storage-info" style="font-size:12px;margin:-6px 0 10px;"></div>
+    <details class="section-box" id="snap-wrap" style="margin-bottom:10px;">
+      <summary>本機還原點 <span id="snap-count" class="muted"></span></summary>
+      <div class="muted" style="font-size:13px;">匯入、雲端同步覆蓋、刪除投資組合或幣種等大幅修改之前，會自動在這台裝置保存一份資料（最近 10 份，不含歷史走勢），改壞了可以還原。</div>
+      <div id="snap-list"></div>
+      <button class="btn soft" onclick="takeSnapshot('手動建立', true)">立即建立還原點</button>
+    </details>
 
     <div class="section-box" id="sync-panel" hidden style="margin-bottom:10px;">
       <div class="sub-title">雲端同步（GitHub Gist）</div>
@@ -226,6 +232,10 @@
           <div id="dca-list"></div>
         </details>
         <details id="tx-tag-wrap" class="tx-details" hidden><summary>標籤損益（策略分類）</summary><div id="tx-tags"></div></details>
+        <details id="tx-report-wrap" class="tx-details" hidden><summary>年度報表（可列印成 PDF）</summary>
+          <div class="alert-form"><label>年度 <select id="report-year"></select></label>
+            <button class="btn" onclick="openAnnualReport()">產生報表</button>
+            <span class="muted" style="font-size:13px;">所有投資組合合計；會開新視窗，可以用瀏覽器「列印 → 另存為 PDF」。報表不套用隱私模式。</span></div></details>
         <details id="tx-tax-wrap" class="tx-details" hidden><summary>台灣報稅輔助（財產交易所得／海外所得）</summary><div id="tx-tax"></div></details>
         <div class="tx-filter" id="tx-filter-wrap"><label for="tx-filter">篩選：</label><select id="tx-filter"></select></div>
         <div id="tx-list"></div>
@@ -288,13 +298,30 @@
         <canvas id="btChart" height="90" hidden role="img" aria-label="再平衡回測走勢圖"></canvas>
       </div>
     </div>
+    <div class="section">
+      <h4>目標試算</h4>
+      <div class="section-box">
+        <div class="muted" style="font-size:13px;">設定目標金額，依每月投入和假設的報酬率估算多久能達成；另外用蒙地卡羅模擬（1000 種隨機走勢，報酬為對數常態分布）看各時間點達成的機率。起始金額預設為目前總資產，每月投入預設為啟用中的定期定額合計。加密貨幣波動很大，這只是假設情境的試算，不是預測。</div>
+        <div class="alert-form" style="margin-top:6px;">
+          <label>目標 NT$ <input type="number" id="goal-target" min="0" step="any" style="width:130px;" placeholder="例如 10000000"></label>
+          <label>起始 NT$ <input type="number" id="goal-start" min="0" step="any" style="width:130px;"></label>
+          <label>每月投入 NT$ <input type="number" id="goal-monthly" min="0" step="any" style="width:100px;"></label>
+          <label>年報酬 <input type="number" id="goal-ret" step="any" value="15" style="width:60px;"> %</label>
+          <label>年化波動 <input type="number" id="goal-vol" min="0" step="any" value="60" style="width:60px;"> %</label>
+          <label>最多 <input type="number" id="goal-years" min="1" max="50" step="1" value="20" style="width:50px;"> 年</label>
+          <button class="btn" onclick="runGoal()">試算</button>
+        </div>
+        <div id="goal-out"></div>
+        <canvas id="goalChart" height="90" hidden role="img" aria-label="目標試算走勢圖"></canvas>
+      </div>
+    </div>
     </div>
 
     <div class="tab-pane" data-tab="accounts" role="tabpanel" id="pane-accounts" aria-labelledby="tab-accounts" tabindex="-1">
     <div class="section">
       <h4>鏈上錢包地址</h4>
       <div class="section-box">
-        <div class="muted" style="font-size:13px;">輸入公開地址（不需要私鑰），用公開 API 查詢餘額：BTC 用 mempool.space，EVM 鏈與 Solana 用 PublicNode，TRON 用 TronGrid。EVM 鏈與 TRON 會一併查 USDT、USDC；其他 ERC-20 代幣可以在地址旁按「新增代幣」。地址會送到這些服務查詢。</div>
+        <div class="muted" style="font-size:13px;">輸入公開地址（不需要私鑰），用公開 API 查詢餘額：BTC 用 mempool.space，EVM 鏈與 Solana 用 PublicNode，TRON 用 TronGrid。EVM 鏈、Solana 與 TRON 會一併查 USDT、USDC 和常見代幣（WBTC、WETH、LINK、ARB、JUP…）；其他代幣可以在地址旁按「新增代幣」。BTC 也可以輸入 xpub（只支援傳統 1 開頭地址的帳戶，會送到 blockchain.info 查詢，xpub 會透露整個帳戶的所有地址）。地址會送到這些服務查詢。</div>
         <div class="alert-form" style="margin-top:6px;">
           <select id="wallet-chain" aria-label="鏈"><option value="btc">Bitcoin (BTC)</option><option value="eth">Ethereum (ETH)</option>
             <option value="evm">所有 EVM 鏈（ETH、Arbitrum、Base、BSC、Polygon）</option><option value="arb">Arbitrum One</option><option value="base">Base</option>
@@ -304,13 +331,16 @@
           <label>歸入 <select id="wallet-pf" class="acct-pf"></select></label>
           <button class="btn" onclick="addWallet()">新增地址</button>
         </div>
+        <div class="alert-form"><label>Solana RPC（查 SPL 代幣用，可空白） <input type="text" id="sol-rpc" placeholder="例如 https://mainnet.helius-rpc.com/?api-key=…" spellcheck="false" autocomplete="off" style="width:320px;"></label>
+          <button class="btn soft" onclick="saveSolRpc()">儲存</button>
+          <span class="muted" style="font-size:13px;">Solana 官方節點不接受網頁直接查代幣：可以填自己申請的免費 RPC（如 Helius），或在下方設定代理伺服器（例如背景提醒的 Worker），會自動透過它查詢。</span></div>
         <div id="wallet-list"></div>
       </div>
     </div>
     <div class="section">
       <h4>交易所 API（唯讀）</h4>
       <div class="section-box">
-        <div class="warn" style="font-size:13px;">⚠ 建立 API Key 時<b>只勾選「讀取」權限</b>，不要開交易或提幣。金鑰只存在這台裝置的瀏覽器（不會備份、也不會雲端同步），但沒有加密，請勿在公用電腦使用。</div>
+        <div class="warn" style="font-size:13px;">⚠ 建立 API Key 時<b>只勾選「讀取」權限</b>，不要開交易或提幣。金鑰只存在這台裝置的瀏覽器（不會備份、也不會雲端同步）；建議設定密碼加密，請勿在公用電腦使用。</div>
         <div class="muted" style="font-size:13px;">OKX 讀取交易帳戶、資金帳戶與活期簡單賺幣；Binance 讀取現貨、資金帳戶與活期理財。交易所可能會擋下瀏覽器直接呼叫（CORS），這時要填自己架設的代理伺服器網址（說明見 README）。</div>
         <div class="alert-form" style="margin-top:6px;">
           <select id="exch-ex" aria-label="交易所"><option value="okx">OKX</option><option value="binance">Binance</option></select>
@@ -323,6 +353,7 @@
         <div class="alert-form"><label>代理伺服器（可空白） <input type="text" id="exch-proxy" placeholder="例如 https://xxx.workers.dev/?url={url}" spellcheck="false" autocomplete="off" style="width:320px;"></label>
           <button class="btn soft" onclick="saveExchProxy()">儲存</button></div>
         <div id="exch-list"></div>
+        <div id="exch-lock" class="alert-form" style="font-size:14px;"></div>
       </div>
     </div>
     <div class="section">
@@ -346,8 +377,8 @@
           當
           <select id="alert-target" aria-label="提醒對象"></select>
           <select id="alert-op" aria-label="條件"><option value="above">≥</option><option value="below">≤</option></select>
-          <select id="alert-cur" aria-label="單位"><option value="USD">USD</option><option value="TWD">TWD</option><option value="PCT">24h 漲跌 %</option></select>
-          <input type="number" id="alert-value" min="0" step="any" placeholder="數值" aria-label="提醒數值">
+          <select id="alert-cur" aria-label="單位"><option value="USD">USD</option><option value="TWD">TWD</option><option value="PCT">24h 漲跌 %</option><option value="PNL">未實現損益 %</option><option value="SHARE">占總資產 %</option></select>
+          <input type="number" id="alert-value" step="any" placeholder="數值" aria-label="提醒數值">
           <button class="btn" onclick="addPriceAlert()">新增提醒</button>
         </div>
         <div class="muted" style="font-size:13px;">每次刷新價格時檢查；觸發後會跳出通知並暫停該提醒，需要時可重新啟用（「24h 漲跌 %」提醒觸發 24 小時後會自動重新啟用）。頁面要保持開啟才會檢查。「配置偏離目標」需要先在表格填好目標 %（合計 100%），任一幣種的占比和目標差超過設定的百分點就提醒。</div>
@@ -402,7 +433,7 @@
     // 開頁時先把這些 key 全部讀進記憶體（JSON 字串），再執行主程式，主程式照樣用同步的 loadJSON / saveJSON。
     // 寫入時先更新記憶體、再非同步寫進 IndexedDB；IndexedDB 不能用時（例如隱私模式限制）整個退回 localStorage。
     const STORE = (() => {
-      const KEYS = new Set(['portfolios', 'asset_history', 'btc_history', 'fx_hist', 'cg_coins_list', 'last_prices', 'last_import']);
+      const KEYS = new Set(['portfolios', 'asset_history', 'btc_history', 'fx_hist', 'cg_coins_list', 'last_prices', 'last_import', 'pf_snapshots']);
       const mem = new Map();
       let db = null, bc = null, failed = false;
       const S = {
@@ -513,7 +544,7 @@
     })();
     // 讀完 IndexedDB 再依序載入 calc.js（計算核心）與 app.js（主程式）；
     // 資料已經搬進 IndexedDB 卻打不開時，停下來提示，不要用空資料啟動
-    const APP_VER = '6'; // 改了任何 .js / app.css 時一起調高，避免瀏覽器快取到舊檔
+    const APP_VER = '7'; // 改了任何 .js / app.css 時一起調高，避免瀏覽器快取到舊檔
     // 依序載入：calc.js（計算核心）→ app.js（主程式）→ 各功能檔；全部載入後才啟動 initApp
     const APP_FILES = ['calc.js', 'app.js', 'import.js', 'tx-tools.js', 'analysis.js'];
     // 可選：載入失敗（網路或防毒軟體誤判攔截）時照常啟動，只有帳戶同步不能用

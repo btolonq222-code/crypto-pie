@@ -1,0 +1,19 @@
+# 每次 push／PR 自動跑單元測試與離線瀏覽器測試
+name: tests
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 單元測試
+        run: node tests/run-tests.js
+      - name: 瀏覽器測試（離線）
+        run: node tests/browser-test.js
+        env:
+          BROWSER: /usr/bin/google-chrome

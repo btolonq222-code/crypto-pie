@@ -305,6 +305,7 @@ function removeCoinById(id){
   if(!p) return;
   const nTx = p.txs.filter(t=>t.coin === id).length;
   if(!confirm(`確定從「${p.name}」刪除 ${getCoinDisplayName(id)}？` + (nTx ? `\n這個幣種的 ${nTx} 筆交易紀錄也會一起刪除。` : ''))) return;
+  if(nTx) takeSnapshot(`刪除 ${coinSymbol(id)} 前`);
   p.cryptos = p.cryptos.filter(c=>c !== id);
   p.txs = p.txs.filter(t=>t.coin !== id);
   delete p.holding[id]; delete p.cost[id]; delete p.target[id];
@@ -379,6 +380,7 @@ function deletePortfolio(){
   const p = curPf();
   if(!p || portfolios.length <= 1) return;
   if(!confirm(`確定刪除投資組合「${p.name}」？裡面的幣種、數量、成本和交易紀錄都會刪除（歷史走勢不受影響）。`)) return;
+  takeSnapshot(`刪除投資組合「${p.name}」前`);
   portfolios = portfolios.filter(x=>x !== p);
   savePortfolios();
   switchPortfolio(portfolios[0].id); // 會重畫交易紀錄
@@ -1393,8 +1395,12 @@ function renderAlertForm(){
 }
 // 配置偏離提醒不需要 ≥/≤ 和幣別
 function updateAlertFormUI(){
-  const drift = $('alert-target').value.startsWith('__drift:');
-  const pct = !drift && $('alert-cur').value === 'PCT';
+  const drift = $('alert-target').value.startsWith('__drift:'), isTotal = $('alert-target').value === '__total';
+  // 「未實現損益 %」只給總資產、「占總資產 %」只給單一幣種
+  const curSel = $('alert-cur');
+  for(const o of curSel.options){ o.hidden = o.value === 'PNL' ? !isTotal : o.value === 'SHARE' ? isTotal : false; o.disabled = o.hidden; }
+  if(curSel.selectedOptions[0] && curSel.selectedOptions[0].hidden) curSel.value = 'USD';
+  const pct = !drift && curSel.value === 'PCT';
   const op = $('alert-op'), want = pct ? 'pct' : 'abs';
   if(op.dataset.mode !== want){
     const prev = op.value;
@@ -1405,7 +1411,7 @@ function updateAlertFormUI(){
   }
   op.hidden = drift;
   $('alert-cur').hidden = drift;
-  $('alert-value').placeholder = drift ? '偏離 %（例如 5）' : pct ? '% （例如 10）' : '數值';
+  $('alert-value').placeholder = drift ? '偏離 %（例如 5）' : pct ? '% （例如 10）' : curSel.value === 'PNL' ? '%（虧損填負數，例如 -20）' : curSel.value === 'SHARE' ? '%（例如 40）' : '數值';
 }
 // 所有投資組合合計的 24 小時漲跌 %：需要每個持有幣種都有最新價格與 24h 漲跌
 function totalChg24(fresh){
@@ -1437,7 +1443,10 @@ function portfolioDrift(pfId, fresh){
   return best;
 }
 // mask：隱私模式下隱藏「總資產」提醒的金額（幣價提醒不算隱私）
+const alertTitle = a => ({drift: '配置提醒', share: '配置提醒', chg: '漲跌提醒', pnl: '損益提醒'})[a.kind] || '價格提醒';
 function alertDesc(a, mask = false){
+  if(a.kind === 'pnl') return `總資產未實現損益 ${a.op === 'above' ? '≥' : '≤'} ${a.value}%`;
+  if(a.kind === 'share') return `${getCoinDisplayName(a.coin)} 占總資產 ${a.op === 'above' ? '≥' : '≤'} ${a.value}%`;
   if(a.kind === 'drift'){
     const p = portfolios.find(x=>x.id === a.pf);
     return `${p ? (portfolios.length > 1 ? `「${p.name}」` : '') : '（已刪除的投資組合）'}任一幣種偏離目標配置 ≥ ${a.value}%`;
@@ -1457,7 +1466,7 @@ function renderAlerts(){
     <div class="alert-item" data-id="${esc(a.id)}">
       <div>${esc(alertDesc(a, privacyOn))}<br>
         <span class="${a.active ? 'muted' : 'warn'}" style="font-size:13px;">${a.active ? '監控中' :
-          `已於 ${fmtTime(a.triggeredAt)} 觸發${a.kind === 'chg' && a.hitValue !== undefined ? `（當時 ${fmtPct(a.hitValue)}，觸發 24 小時後自動重新啟用）` : a.kind === 'drift' && a.hitValue ? `（當時 ${esc(coinSymbol(a.hitCoin || ''))} 偏離 ${a.hitValue.toFixed(2)}%）` : a.hitValue ? `（當時 ${privacyOn && a.kind === 'total' ? MASK : fmtMoney(a.hitValue, 8)}）` : ''}`}</span></div>
+          `已於 ${fmtTime(a.triggeredAt)} 觸發${a.kind === 'chg' && a.hitValue !== undefined ? `（當時 ${fmtPct(a.hitValue)}，觸發 24 小時後自動重新啟用）` : a.kind === 'drift' && a.hitValue ? `（當時 ${esc(coinSymbol(a.hitCoin || ''))} 偏離 ${a.hitValue.toFixed(2)}%）` : (a.kind === 'pnl' || a.kind === 'share') && typeof a.hitValue === 'number' ? `（當時 ${a.kind === 'pnl' ? fmtPct(a.hitValue) : a.hitValue.toFixed(2) + '%'}）` : a.hitValue ? `（當時 ${privacyOn && a.kind === 'total' ? MASK : fmtMoney(a.hitValue, 8)}）` : ''}`}</span></div>
       <div class="actions">
         ${a.active ? '' : '<button class="btn soft" data-act="reset">重新啟用</button>'}
         <button class="btn danger" data-act="del">刪除</button>
@@ -1492,6 +1501,19 @@ function addPriceAlert(){
     if('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
     return;
   }
+  if($('alert-cur').value === 'PNL' || $('alert-cur').value === 'SHARE'){
+    const pnl = $('alert-cur').value === 'PNL';
+    if(!isFinite(value) || (!pnl && !(value > 0 && value < 100)) || (pnl && !(value > -100))){ alert(pnl ? '請輸入百分比，例如 50 或 -20' : '請輸入 0 到 100 之間的百分比，例如 40'); return; }
+    priceAlerts.push({id: Date.now().toString(36) + Math.random().toString(36).slice(2,5), kind: pnl ? 'pnl' : 'share',
+                      coin: pnl ? null : target, op: $('alert-op').value, cur: '%', value, active: true, triggeredAt: null});
+    savePriceAlerts();
+    $('alert-value').value = '';
+    renderAlerts();
+    if(pnl && !computeTotalsAll(lastPrices).costComplete) alert('有持倉還沒填買入均價（或沒有交易紀錄），要全部都有成本才會檢查未實現損益。');
+    if('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
+    return;
+  }
+  if(!(value > 0)){ alert('請輸入大於 0 的數值'); return; }
   priceAlerts.push({
     id: Date.now().toString(36) + Math.random().toString(36).slice(2,5),
     kind: target === '__total' ? 'total' : 'coin',
@@ -1522,6 +1544,18 @@ function checkAlerts(fresh, totalComplete){
       }
       continue;
     }
+    if(a.kind === 'pnl' || a.kind === 'share'){
+      if(!tot || !(tot.twd > 0)) continue;
+      if(a.kind === 'pnl'){ if(!tot.costComplete || !(tot.cost > 0)) continue; cur = pnlPct(tot.twd, tot.cost); }
+      else { const p = fresh[a.coin]; if(!p) continue; cur = totalQty(a.coin) * Number(p.twd) / tot.twd * 100; }
+      if(!isFinite(cur)) continue;
+      if(a.op === 'above' ? cur >= a.value : cur <= a.value){
+        a.active = false; a.triggeredAt = Date.now(); a.hitValue = cur;
+        changed = true;
+        notifyAlert(a, cur);
+      }
+      continue;
+    }
     if(a.kind === 'drift'){
       const d = portfolioDrift(a.pf, fresh);
       if(!d) continue;
@@ -1545,11 +1579,11 @@ function checkAlerts(fresh, totalComplete){
   if(changed){ savePriceAlerts(); renderAlerts(); }
 }
 function notifyAlert(a, cur){
-  const msg = a.kind === 'chg' ? `${alertDesc(a)}（目前 ${fmtPct(cur)}）` : a.kind === 'drift'
+  const msg = a.kind === 'chg' || a.kind === 'pnl' ? `${alertDesc(a)}（目前 ${fmtPct(cur)}）` : a.kind === 'share' ? `${alertDesc(a)}（目前 ${cur.toFixed(2)}%）` : a.kind === 'drift'
     ? `${alertDesc(a)}（目前 ${coinSymbol(a.hitCoin)} 偏離 ${cur.toFixed(2)}%，可以看「目標配置與再平衡建議」）`
     : `${alertDesc(a)}（目前 ${a.cur === 'USD' ? 'US$' : 'NT$'} ${fmtMoney(cur, cur < 1 ? 8 : 2)}）`;
   if('Notification' in window && Notification.permission === 'granted'){
-    try{ new Notification(a.kind === 'drift' ? '配置提醒' : a.kind === 'chg' ? '漲跌提醒' : '價格提醒', {body: msg}); }catch(e){}
+    try{ new Notification(alertTitle(a), {body: msg}); }catch(e){}
   }
   const item = document.createElement('div');
   item.className = 'banner-item';
@@ -1557,7 +1591,7 @@ function notifyAlert(a, cur){
   item.querySelector('span').textContent = '🔔 ' + msg;
   item.querySelector('button').onclick = ()=>item.remove();
   $('alert-banner').appendChild(item);
-  pushRemote((a.kind === 'drift' ? '配置提醒' : a.kind === 'chg' ? '漲跌提醒' : '價格提醒') + '：' + msg);
+  pushRemote(alertTitle(a) + '：' + msg);
 }
 
 /* ================= 交易紀錄 UI ================= */
@@ -1618,6 +1652,7 @@ function renderTxSection(){
   renderDca();
   renderTagReport();
   renderTax();
+  renderReportForm();
   checkRecon();
   if(coinChartState) renderCoinChart();
   if(!all.length){ $('tx-list').innerHTML = ''; return; }
@@ -1627,17 +1662,17 @@ function renderTxSection(){
   const list = all.filter(x=>fil === 'all' || (fil.startsWith('tag:') ? x.t.tag === fil.slice(4) : x.t.coin === fil)).reverse();
   const shown = txShowAll ? list : list.slice(0, TX_PAGE);
   const merged = !p;
-  $('tx-list').innerHTML = `<div class="sub-title">交易明細</div><div class="table-wrap"><table>
+  $('tx-list').innerHTML = `<div class="sub-title">交易明細</div><div class="table-wrap"><table class="tx-table">
     <thead><tr><th>日期</th>${merged ? '<th>投資組合</th>' : ''}<th>類型</th><th>幣種</th><th>數量</th><th>單價 (TWD)</th><th>手續費</th><th>總額 (TWD)</th>${merged ? '' : '<th></th>'}</tr></thead>
     <tbody>${shown.map(({t, pf})=>{
       const tt = txTypeOf(t), total = txTotal(t);
       const priceTxt = t.fmv > 0 ? `<span class="muted" title="取得當天市價">${fmtPrice(t.fmv, 'zh-TW')}</span>` : !tt.price ? '-' : fmtPrice(t.price, 'zh-TW') === '-' ? '0' : fmtPrice(t.price, 'zh-TW');
       return `<tr data-pf="${esc(pf.id)}" data-tx="${esc(t.id)}"${editingTx && editingTx.txId === t.id ? ' class="tx-editing"' : ''}>
-        <td>${esc(t.date)}</td>${merged ? `<td>${esc(pf.name)}</td>` : ''}
-        <td><b class="${tt.cls}">${tt.label}</b>${t.link ? '<span class="tag-chip" title="幣換幣的其中一筆">兌換</span>' : ''}${t.tag ? `<span class="tag-chip">${esc(t.tag)}</span>` : ''}${t.note ? ` <span class="muted">${esc(t.note)}</span>` : ''}</td>
-        <td>${esc(coinSymbol(t.coin))}</td><td>${M(fmtQty(t.qty))}</td><td>${priceTxt}</td>
-        <td>${t.fee ? M(fmtMoney(t.fee)) : '-'}</td><td>${total === null ? '-' : M(fmtMoney(total, 0))}</td>
-        ${merged ? '' : '<td style="white-space:nowrap;"><button class="btn soft" data-txedit="1">編輯</button> <button class="btn danger" data-txdel="1">刪除</button></td>'}</tr>`;
+        <td data-label="日期">${esc(t.date)}</td>${merged ? `<td data-label="投資組合">${esc(pf.name)}</td>` : ''}
+        <td class="tx-type-cell"><b class="${tt.cls}">${tt.label}</b>${t.link ? '<span class="tag-chip" title="幣換幣的其中一筆">兌換</span>' : ''}${t.tag ? `<span class="tag-chip">${esc(t.tag)}</span>` : ''}${t.note ? ` <span class="muted">${esc(t.note)}</span>` : ''}</td>
+        <td data-label="幣種">${esc(coinSymbol(t.coin))}</td><td data-label="數量">${M(fmtQty(t.qty))}</td><td data-label="單價 (TWD)">${priceTxt}</td>
+        <td data-label="手續費">${t.fee ? M(fmtMoney(t.fee)) : '-'}</td><td data-label="總額 (TWD)">${total === null ? '-' : M(fmtMoney(total, 0))}</td>
+        ${merged ? '' : '<td class="no-label" style="white-space:nowrap;"><button class="btn soft" data-txedit="1">編輯</button> <button class="btn danger" data-txdel="1">刪除</button></td>'}</tr>`;
     }).join('')}</tbody></table></div>` +
     (list.length > TX_PAGE ? `<button class="btn soft" data-txmore="1" style="margin-top:6px;">${txShowAll ? '只顯示最近 ' + TX_PAGE + ' 筆' : `顯示全部 ${list.length} 筆`}</button>` : '') +
     (merged ? '<div class="muted" style="font-size:13px;margin-top:6px;">合併檢視只能查看，新增、編輯或刪除交易請切換到個別投資組合。</div>' : '');
@@ -2290,6 +2325,47 @@ function downloadBlob(filename, blob){
   document.body.appendChild(a); a.click(); document.body.removeChild(a);
   setTimeout(()=>URL.revokeObjectURL(url), 1000);
 }
+/* ================= 本機還原點 ================= */
+// 大幅修改前自動保存投資組合、提醒、排程、錢包與設定（不含歷史走勢），存在 IndexedDB（pf_snapshots）
+const SNAP_MAX = 10;
+function snapshotData(){ const b = buildBackup(); delete b.asset_history; return b; }
+function takeSnapshot(reason, manual = false){
+  try{
+    const list = loadJSON('pf_snapshots', []) || [];
+    const data = snapshotData();
+    // 和最近一份一樣就不重複保存（手動建立除外）
+    if(!manual && list.length && JSON.stringify(list[0].data.portfolios) === JSON.stringify(data.portfolios)) return false;
+    list.unshift({id: newPfId(), ts: Date.now(), reason: String(reason || ''), data});
+    saveJSON('pf_snapshots', list.slice(0, SNAP_MAX));
+    renderSnapshots();
+    return true;
+  }catch(e){ console.warn('建立還原點失敗', e); return false; }
+}
+function renderSnapshots(){
+  const list = loadJSON('pf_snapshots', []) || [];
+  $('snap-count').textContent = list.length ? `（${list.length}）` : '';
+  if(!$('snap-wrap').open) return;
+  $('snap-list').innerHTML = list.length ? list.map(x=>{
+    const pfs = x.data.portfolios || [], n = pfs.reduce((t, p)=>t + (p.txs || []).length, 0);
+    return `<div class="alert-item" data-snap="${esc(x.id)}"><div>${fmtTime(x.ts)}｜${esc(x.reason)}<br>
+      <span class="muted" style="font-size:13px;">${pfs.length} 個投資組合、${n} 筆交易、${pfs.reduce((t, p)=>t + (p.cryptos || []).length, 0)} 個幣種</span></div>
+      <div class="actions"><button class="btn soft" data-snap-act="restore">還原</button><button class="btn soft" data-snap-act="dl">下載</button><button class="btn danger" data-snap-act="del">刪除</button></div></div>`;
+  }).join('') : '<div class="muted" style="font-size:13px;margin:6px 0;">還沒有還原點。</div>';
+}
+function onSnapClick(e){
+  const b = e.target.closest('[data-snap-act]');
+  if(!b) return;
+  const id = b.closest('[data-snap]').dataset.snap, list = loadJSON('pf_snapshots', []) || [], x = list.find(s=>s.id === id);
+  if(!x) return;
+  const act = b.dataset.snapAct;
+  if(act === 'dl') downloadBlob(`crypto_snapshot_${localDateStr(new Date(x.ts))}.json`, new Blob([JSON.stringify(x.data, null, 2)], {type: 'application/json'}));
+  else if(act === 'del'){ saveJSON('pf_snapshots', list.filter(s=>s !== x)); renderSnapshots(); }
+  else if(act === 'restore' && confirm(`還原到 ${fmtTime(x.ts)}（${x.reason}）的資料？\n目前的投資組合、交易、提醒和排程會被取代（歷史走勢不變）；還原前會先自動保存一份目前的資料。`)){
+    applyBackupData(x.data, {snapReason: '還原前'});
+    markLocalChange();
+    renderSnapshots();
+  }
+}
 // API 金鑰、推播 token 不放進備份（也就不會上傳到雲端）
 function buildBackup(){
   return { version: 3, portfolios, active_portfolio: activePf, asset_history: getHistory(), price_alerts: priceAlerts,
@@ -2299,8 +2375,10 @@ function downloadBackup(filename){
   downloadBlob(filename, new Blob([JSON.stringify(buildBackup(), null, 2)], {type:'application/json'}));
 }
 // 套用備份（匯入 JSON、雲端同步共用）；mergeHistory：歷史紀錄合併而不是取代
-function applyBackupData(data, {mergeHistory = false} = {}){
+function applyBackupData(data, {mergeHistory = false, snapReason = '套用備份前'} = {}){
   let pfs = null;
+  const valid = data && ((Array.isArray(data.portfolios) && data.portfolios.length) || (data.cryptos && data.holding));
+  if(valid) takeSnapshot(snapReason);
   // 成本法要在重算交易（normalizePortfolio）之前套用
   if(data && data.settings && COST_METHODS[data.settings.cost_method]){ setCostMethod(data.settings.cost_method); localStorage.setItem('cost_method', costMethod); $('cost-method').value = costMethod; }
   if(data && data.settings && REWARD_BASES[data.settings.reward_basis]){ setRewardBasis(data.settings.reward_basis); localStorage.setItem('reward_basis', rewardBasis); $('reward-basis').value = rewardBasis; }
@@ -2363,7 +2441,7 @@ function importData(e){
     const ok = data && ((Array.isArray(data.portfolios) && data.portfolios.length) || (data.cryptos && data.holding));
     if(!ok){ alert("匯入格式錯誤"); return; }
     if(!confirm('匯入會覆蓋目前所有的投資組合資料，確定要匯入嗎？')) return;
-    applyBackupData(data);
+    applyBackupData(data, {snapReason: '匯入備份前'});
     markLocalChange();
   };
   reader.readAsText(file);
@@ -2505,7 +2583,7 @@ async function syncPull(manual){
         return;
       }
     }
-    if(!applyBackupData(remote, {mergeHistory: true})) throw new Error('雲端資料格式不對');
+    if(!applyBackupData(remote, {mergeHistory: true, snapReason: '雲端同步前'})) throw new Error('雲端資料格式不對');
     localStorage.setItem('local_updated_at', String(rAt));
     syncState = {lastSyncAt: rAt, remoteAt: rAt};
     saveJSON('sync_state', syncState);
@@ -2602,6 +2680,7 @@ function togglePrivacy(){
   renderTxSection();
   if(acctReady()) renderAccounts();
   if(btState) renderBacktestChart();
+  if(goalState) runGoal(); // 重畫遮蔽／取消遮蔽的金額
 }
 
 /* ================= 深色模式 ================= */
@@ -2623,6 +2702,7 @@ function toggleTheme(){
   if(coinChartState) renderCoinChart();
   renderTxMonthly();
   if(btState) renderBacktestChart();
+  if(goalState) renderGoalChart();
 }
 
 /* ================= K 線（依目前檢視的幣種全部顯示） ================= */
@@ -2766,6 +2846,25 @@ async function renderStorageInfo(){
 const TABS = ['assets', 'tx', 'hist', 'analysis', 'accounts', 'alerts', 'kline', 'all'];
 let mainTab = localStorage.getItem('main_tab');
 if(!TABS.includes(mainTab)) mainTab = 'assets';
+// 手機：在內容區左右滑動切換分頁（表格、圖表、輸入框、K 線裡的滑動不算）
+function initSwipeTabs(){
+  let sx = 0, sy = 0, ok = false;
+  document.addEventListener('touchstart', e=>{
+    const t = e.touches[0], el = e.target;
+    ok = e.touches.length === 1 && !el.closest('.table-wrap, canvas, iframe, input, select, textarea, .tabs, .kline-block, #coin-picker');
+    sx = t.clientX; sy = t.clientY;
+  }, {passive: true});
+  document.addEventListener('touchend', e=>{
+    if(!ok) return;
+    ok = false;
+    const t = e.changedTouches[0], dx = t.clientX - sx, dy = t.clientY - sy;
+    if(Math.abs(dx) < 90 || Math.abs(dy) > Math.abs(dx) * 0.5) return;
+    const list = TABS.filter(x=>x !== 'all'), i = list.indexOf(localStorage.getItem('main_tab') || 'assets');
+    if(i < 0) return;
+    const next = list[i + (dx < 0 ? 1 : -1)];
+    if(next) setTab(next, true);
+  }, {passive: true});
+}
 function setTab(t, scroll = false){
   if(!TABS.includes(t)) return;
   mainTab = t;
@@ -2779,8 +2878,11 @@ function setTab(t, scroll = false){
   });
   document.querySelectorAll('.tab-pane').forEach(p=>{ p.hidden = t !== 'all' && p.dataset.tab !== t; });
   if((t === 'accounts' || t === 'all') && acctReady()) renderAccounts();
+  if(t === 'analysis' || t === 'all') fillGoalDefaults();
   if(t === 'tx' || t === 'all') renderTxMonthly(); // 隱藏時沒有畫
   if(scroll){ const nav = $('main-tabs'); if(nav.getBoundingClientRect().top < 0) nav.scrollIntoView(); }
+  const cur = document.querySelector(`#main-tabs [data-tab="${t}"]`);
+  if(cur && cur.scrollIntoView) cur.scrollIntoView({block: 'nearest', inline: 'nearest'}); // 手機上分頁列可以橫向捲動
   renderTabBadges();
 }
 // 有已觸發、還沒重新啟用的提醒時，在「提醒」分頁標一個點
@@ -2823,6 +2925,9 @@ function initApp(){
   renderAlerts();
   renderTxSection();
   renderPushForm();
+  renderSnapshots();
+  $('snap-wrap').addEventListener('toggle', renderSnapshots);
+  $('snap-list').addEventListener('click', onSnapClick);
   renderWorkerForm();
   if(workerOn()) setTimeout(workerTick, 3000);
   initialized = true;
@@ -2905,6 +3010,7 @@ function initApp(){
     $('pane-accounts').innerHTML = '<div class="section"><div class="section-box warn">帳戶同步功能的程式檔（accounts.js）沒有載入成功，可能是網路問題，或被防毒軟體誤判攔截（它會查詢鏈上錢包與交易所餘額）。其他功能不受影響；重新整理或把這個網站加入防毒軟體的例外後再試。</div></div>';
   }
   document.addEventListener('keydown', e=>{ if(e.key === 'Escape' && editingTx) cancelTxEdit(); });
+  initSwipeTabs();
   $('tx-list').addEventListener('click', e=>{
     if(e.target.closest('[data-txmore]')){ txShowAll = !txShowAll; renderTxSection(); return; }
     const ed = e.target.closest('[data-txedit]');

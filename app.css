@@ -163,4 +163,19 @@ th.sortable:focus-visible, th .sortable:focus-visible { outline-offset:-2px; }
   #asset-table td.no-label { justify-content:flex-end; }
   #asset-table .empty-row td { justify-content:center; }
   #asset-table .empty-row td::before { content:none; }
+  /* 交易明細也改成卡片 */
+  .tx-table thead { display:none; }
+  .tx-table, .tx-table tbody, .tx-table tr, .tx-table td { display:block; width:100%; }
+  .tx-table tr { border:1px solid var(--line); border-radius:10px; padding:6px 10px; margin-bottom:8px; background: var(--panel); }
+  .tx-table td { display:flex; justify-content:space-between; gap:10px; border:none !important; padding:2px 0; white-space:normal; text-align:right; }
+  .tx-table td::before { content: attr(data-label); color: var(--muted); font-size:13px; text-align:left; }
+  .tx-table td.tx-type-cell { justify-content:flex-start; flex-wrap:wrap; text-align:left; }
+  .tx-table td.tx-type-cell::before, .tx-table td.no-label::before { content:none; }
+  .tx-table td.no-label { justify-content:flex-end; }
+  /* 表單欄位放大、兩欄排列，按鈕好按 */
+  .alert-form input, .alert-form select { font-size:16px; padding:6px 8px; } /* 16px：iOS 不會自動放大頁面 */
+  #tx-form input, #tx-form select { flex:1 1 calc(50% - 6px); width:auto; min-width:0; }
+  #tx-form #tx-note, #tx-form #tx-tag { flex-basis:100%; }
+  .btn { min-height:36px; }
+  .tabs button { padding:10px 12px; }
 }

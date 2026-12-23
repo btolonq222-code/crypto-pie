@@ -28,6 +28,19 @@ function startServer(){
   const srv = http.createServer((req, res)=>{
     const u = decodeURIComponent(new URL(req.url, 'http://x').pathname);
     if(u === '/__seed'){ res.writeHead(200, {'content-type': 'text/html; charset=utf-8'}); res.end('<!DOCTYPE html><title>seed</title>'); return; }
+    if(u === '/__proxy'){ // 模擬 Worker 的代理：伺服器端轉送、不帶 Origin（只在 --online 用到）
+      const target = new URL(req.url, 'http://x').searchParams.get('url') || '';
+      if(!/^https:\/\/api\.mainnet-beta\.solana\.com\//.test(target)){ res.writeHead(400); res.end(); return; }
+      let body = '';
+      req.on('data', c=>body += c);
+      req.on('end', async ()=>{
+        try{
+          const r = await fetch(target, {method: req.method, headers: {'content-type': 'application/json'}, body: req.method === 'POST' ? body : undefined});
+          res.writeHead(r.status, {'content-type': 'application/json', 'access-control-allow-origin': '*'}); res.end(await r.text());
+        }catch(e){ res.writeHead(502); res.end(); }
+      });
+      return;
+    }
     const f = path.normalize(path.join(ROOT, u === '/' ? 'index.html' : u));
     if(!f.startsWith(ROOT) || !fs.existsSync(f) || fs.statSync(f).isDirectory()){ res.writeHead(404); res.end('not found'); return; }
     res.writeHead(200, {'content-type': TYPES[path.extname(f)] || 'application/octet-stream', 'cache-control': 'no-store'});
@@ -39,6 +52,7 @@ function startServer(){
 async function connect(browserPath, profile){
   const args = ['--remote-debugging-port=0', '--user-data-dir=' + profile, '--no-first-run', '--no-default-browser-check', '--disable-extensions', 'about:blank'];
   if(!SHOW) args.unshift('--headless=new', '--disable-gpu');
+  if(process.env.CI) args.unshift('--no-sandbox'); // GitHub Actions 的容器沒有 sandbox 權限
   const proc = spawn(browserPath, args, {stdio: 'ignore'});
   let port = null;
   for(let i = 0; i < 80 && !port; i++){
@@ -222,6 +236,20 @@ async function connect(browserPath, profile){
         const errs = await ev(`wallets.filter(w=>acctBal[w.id].err && !acctBal[w.id].ts).map(w=>w.chain + ' ' + acctBal[w.id].err)`);
         eqv(errs, [], '查詢失敗：');
       });
+      await check('連網：Solana（含 SPL 代幣）與 BTC xpub', async ()=>{
+        await ev(`exchProxy = location.origin + '/__proxy?url={url}'`); // 透過代理查 SPL 代幣
+        await ev(`(()=>{ const $ = id => document.getElementById(id);
+          $('wallet-chain').value = 'sol'; $('wallet-addr').value = 'vines1vzrYbzLMRdu58ou5XTby4qAqVRLmqo36NKPTg'; addWallet(); })()`);
+        assert(await waitFor(`!acctBusy`, 60000), '查詢逾時');
+        await ev(`(()=>{ const $ = id => document.getElementById(id);
+          $('wallet-chain').value = 'btc'; $('wallet-addr').value = 'xpub6CUGRUonZSQ4TWtTMmzXdrXDtypWKiKrhko4egpiMZbpiaQL2jkwSB1icqYh2cfDfVxdx4df189oLKnC5fSwqPfgyP3hooxujYzAu3fDVmz'; addWallet(); })()`);
+        assert(await waitFor(`!acctBusy && wallets.length === 7 && wallets.every(w=>acctBal[w.id] && (acctBal[w.id].ts || acctBal[w.id].err))`, 90000), '查詢逾時');
+        const r = await ev(`(()=>{ const s = wallets.find(w=>w.chain === 'sol'), x = wallets.find(w=>w.chain === 'btc'); return [acctBal[s.id].err || '', acctBal[s.id].warn || '', 'solana' in (acctBal[s.id].ids || {}), acctBal[x.id].err || '', (acctBal[x.id].ids || {}).bitcoin > 0]; })()`);
+        eqv(r, ['', '', true, '', true]);
+        const spl = await ev(`Object.keys(acctBal[wallets.find(w=>w.chain === 'sol').id].ids)`);
+        console.log('      （Solana 查到：' + spl.join('、') + '）');
+        await ev(`exchProxy = ''`);
+      });
     }
     await check('Worker 設定檢查密鑰長度', async ()=>{
       await ev(`(()=>{ document.getElementById('worker-url').value = 'https://x.workers.dev'; document.getElementById('worker-secret').value = 'short'; return saveWorkerCfg(); })()`);
@@ -238,7 +266,7 @@ async function connect(browserPath, profile){
     await check('備份內容不含金鑰、含設定', async ()=>{
       const b = await ev(`JSON.stringify(buildBackup())`);
       const o = JSON.parse(b);
-      eqv([o.version, o.settings.reward_basis, o.wallets.length], [3, 'zero', 5]);
+      eqv([o.version, o.settings.reward_basis, o.wallets.length], [3, 'zero', ONLINE ? 7 : 5]);
       assert(!/tgToken|"secret"/.test(b));
     });
     if(ONLINE){
@@ -248,6 +276,64 @@ async function connect(browserPath, profile){
       });
     }
 
+    console.log('第三輪功能');
+    await check('還原點：刪除幣種前自動建立、可以還原', async ()=>{
+      await ev(`setTab('assets')`);
+      const n0 = await ev(`(loadJSON('pf_snapshots', []) || []).length`);
+      await ev(`removeCoinById('bitcoin')`);
+      eqv(await ev(`curPf().cryptos.includes('bitcoin')`), false);
+      assert(await ev(`(loadJSON('pf_snapshots', []) || []).length`) > n0, '沒有建立還原點');
+      await ev(`document.getElementById('snap-wrap').open = true; renderSnapshots()`);
+      await ev(`document.querySelector('#snap-list [data-snap-act="restore"]').click()`);
+      assert(await waitFor(`curPf().cryptos.includes('bitcoin')`), '還原失敗');
+    });
+    await check('交易所金鑰：設定密碼後不留明文', async ()=>{
+      await ev(`setTab('accounts')`);
+      await ev(`exchKeys.push({id: 'k1', ex: 'okx', key: 'KEY12345678', secret: 'SEC-SECRET', pass: 'P', pfId: 'p1'}); saveExchKeys(); renderAccounts()`);
+      await ev(`document.getElementById('exch-lock-pass').value = 'password1'; document.getElementById('exch-lock-pass2').value = 'password1'; setExchPassword()`);
+      assert(await waitFor(`!!localStorage.getItem('exch_keys_enc')`), '沒有加密保存');
+      eqv(await ev(`[localStorage.getItem('exch_keys'), localStorage.getItem('exch_keys_enc').includes('SEC-SECRET')]`), [null, false]);
+      await ev(`lockExchKeys()`);
+      assert(await ev(`document.getElementById('exch-lock').textContent.includes('已鎖定') && document.querySelectorAll('#exch-list .acct-item').length === 1`));
+      await ev(`document.getElementById('exch-unlock-pass').value = 'password1'; unlockExchKeys()`);
+      assert(await waitFor(`!exchLocked && exchKeys.length === 1 && exchKeys[0].secret === 'SEC-SECRET'`), '解鎖失敗');
+      await ev(`exchKeys = []; saveExchKeys(); exchPassMem = ''; saveExchKeys(); renderAccounts()`);
+    });
+    await check('損益提醒的單位選項', async ()=>{
+      await ev(`setTab('alerts'); renderAlertForm(); document.getElementById('alert-target').value = '__total'; updateAlertFormUI()`);
+      eqv(await ev(`[...document.querySelectorAll('#alert-cur option')].filter(o=>!o.hidden).map(o=>o.value)`), ['USD', 'TWD', 'PCT', 'PNL']);
+      await ev(`document.getElementById('alert-target').value = 'ethereum'; updateAlertFormUI()`);
+      eqv(await ev(`[...document.querySelectorAll('#alert-cur option')].filter(o=>!o.hidden).map(o=>o.value)`), ['USD', 'TWD', 'PCT', 'SHARE']);
+      await ev(`(()=>{ const $ = id => document.getElementById(id); $('alert-cur').value = 'SHARE'; updateAlertFormUI(); $('alert-op').value = 'above'; $('alert-value').value = '40'; addPriceAlert(); })()`);
+      eqv(await ev(`priceAlerts[priceAlerts.length - 1].kind`), 'share');
+    });
+    await check('年度報表與目標試算', async ()=>{
+      await ev(`setTab('tx')`);
+      assert(await ev(`!document.getElementById('tx-report-wrap').hidden && [...document.querySelectorAll('#report-year option')].some(o=>o.value === '2024')`), '沒有年度選項');
+      assert(await ev(`annualReportHtml('2024').includes('2024 年度加密資產報表')`));
+      await ev(`setTab('analysis'); document.getElementById('goal-target').value = '5000000'; runGoal()`);
+      assert(await ev(`document.getElementById('goal-out').textContent.includes('達成機率') && !document.getElementById('goalChart').hidden`), '試算沒有結果');
+      assert(Number(await ev(`document.getElementById('goal-start').value`)) > 0, '起始金額沒有預設');
+    });
+    await check('手機版：交易明細卡片、左右滑動切換分頁', async ()=>{
+      await send('Emulation.setDeviceMetricsOverride', {width: 390, height: 844, deviceScaleFactor: 2, mobile: true});
+      await send('Emulation.setTouchEmulationEnabled', {enabled: true});
+      await ev(`setTab('tx')`);
+      eqv(await ev(`getComputedStyle(document.querySelector('.tx-table thead')).display`), 'none');
+      eqv(await ev(`getComputedStyle(document.querySelector('.tx-table tr')).display`), 'block');
+      await ev(`window.__touchLog = []; ['touchstart', 'touchend'].forEach(n=>document.addEventListener(n, e=>window.__touchLog.push([n, e.target.tagName, e.changedTouches[0] && Math.round(e.changedTouches[0].clientX)]), {passive: true}))`);
+      // 找一個不在表格、輸入框、分頁列上的位置開始滑
+      const y = await ev(`(()=>{ for(let y = 200; y < 820; y += 20){ const el = document.elementFromPoint(330, y), e2 = document.elementFromPoint(60, y);
+        if(el && e2 && !el.closest('.table-wrap, canvas, iframe, input, select, textarea, .tabs, button, a') && !e2.closest('.tabs')) return y; } return 400; })()`);
+      await send('Input.dispatchTouchEvent', {type: 'touchStart', touchPoints: [{x: 330, y}]});
+      await send('Input.dispatchTouchEvent', {type: 'touchMove', touchPoints: [{x: 200, y}]});
+      await send('Input.dispatchTouchEvent', {type: 'touchMove', touchPoints: [{x: 60, y: y + 4}]});
+      await send('Input.dispatchTouchEvent', {type: 'touchEnd', touchPoints: []});
+      assert(await waitFor(`localStorage.getItem('main_tab') === 'hist'`, 3000), '向左滑應該到下一個分頁：' + await ev(`JSON.stringify(window.__touchLog || [])`));
+      await send('Emulation.clearDeviceMetricsOverride');
+      await send('Emulation.setTouchEmulationEnabled', {enabled: false});
+    });
+
     console.log('accounts.js 載入失敗時');
     await check('其他功能照常、帳戶同步顯示說明', async ()=>{
       blockAccounts = true;
@@ -255,7 +341,7 @@ async function connect(browserPath, profile){
       eqv(await ev(`[acctReady(), typeof calcTxs, document.querySelectorAll('#asset-table tbody tr[data-coin]').length]`), [false, 'function', 3]);
       await ev(`setTab('accounts')`);
       assert(await ev(`document.getElementById('pane-accounts').textContent.includes('沒有載入成功')`), '沒有顯示說明');
-      eqv(await ev(`buildBackup().wallets.length`), 5, '備份仍要包含錢包');
+      eqv(await ev(`buildBackup().wallets.length`), ONLINE ? 7 : 5, '備份仍要包含錢包');
       await ev(`autoTick()`);
       blockAccounts = false;
     });

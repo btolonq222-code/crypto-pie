@@ -157,3 +157,53 @@ function renderBacktestChart(){
       plugins: {tooltip: {callbacks: {label: ctx => `${ctx.dataset.label}：${fmtMoney(ctx.parsed.y, 1)}`}}}}
   });
 }
+
+/* ================= 目標試算 ================= */
+let goalChart = null, goalState = null;
+// 起始金額、每月投入的預設值
+function fillGoalDefaults(){
+  if(!$('goal-start').value){ const t = computeTotalsAll(lastPrices); if(t.twd > 0) $('goal-start').value = Math.round(t.twd); }
+  if(!$('goal-monthly').value){ const m = dcaPlans.filter(x=>x.active && portfolios.some(p=>p.id === x.pfId)).reduce((t, x)=>t + x.amount, 0); if(m > 0) $('goal-monthly').value = Math.round(m); }
+  const saved = loadJSON('goal_cfg', null);
+  if(saved && !$('goal-target').value) $('goal-target').value = saved.target || '';
+}
+function runGoal(){
+  const n = id => parseFloat($(id).value);
+  const target = n('goal-target'), start = n('goal-start') || 0, monthly = n('goal-monthly') || 0, r = (n('goal-ret') || 0) / 100, sigma = (n('goal-vol') || 0) / 100;
+  const years = Math.min(50, Math.max(1, Math.round(n('goal-years') || 20)));
+  if(!(target > 0)){ $('goal-out').innerHTML = '<div class="warn">請輸入目標金額。</div>'; return; }
+  if(!(r > -1) || !(sigma >= 0) || sigma > 3){ $('goal-out').innerHTML = '<div class="warn">報酬率或波動度不合理。</div>'; return; }
+  saveJSON('goal_cfg', {target});
+  const months = years * 12, det = goalMonths(start, monthly, r, target, months);
+  const mc = goalMonteCarlo({start, monthly, r, sigma, target, months, paths: 1000, seed: 42});
+  const ym = m => { const d = new Date(); d.setMonth(d.getMonth() + m); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; };
+  const dur = m => m === 0 ? '已達成' : `${Math.floor(m / 12) ? Math.floor(m / 12) + ' 年 ' : ''}${m % 12 ? m % 12 + ' 個月' : ''}（約 ${ym(m)}）`;
+  const probAt = y => mc.hit[Math.min(months, y * 12)];
+  const marks = [1, 3, 5, 10, 15, 20, 30].filter(y=>y <= years);
+  $('goal-out').innerHTML = `<div class="kv-grid" style="margin-top:8px;">
+      <div>固定 ${fmtPct(r * 100)} 年報酬<b>${det === null ? `${years} 年內達不到` : dur(det)}</b></div>
+      <div>模擬：一半機率達成的時間<b>${mc.medianHit === null ? `${years} 年內不到一半` : dur(mc.medianHit)}</b></div>
+      <div>${years} 年後的中位數<b>NT$ ${M(fmtMoney(mc.pctl[months].p50, 0))}</b></div>
+      <div>${years} 年後（較差 10%～較好 10%）<b>${M(fmtMoney(mc.pctl[months].p10, 0))} ～ ${M(fmtMoney(mc.pctl[months].p90, 0))}</b></div></div>
+    <div class="table-wrap"><table><thead><tr><th>到第幾年</th>${marks.map(y=>`<th>${y} 年</th>`).join('')}</tr></thead>
+      <tbody><tr><td>達成機率</td>${marks.map(y=>`<td>${(probAt(y) * 100).toFixed(0)}%</td>`).join('')}</tr></tbody></table></div>
+    <div class="muted" style="font-size:13px;">累計投入 NT$ ${M(fmtMoney(start + monthly * months, 0))}（起始＋每月投入 × ${months} 個月）。年報酬為「中位數」報酬；波動越大，同樣的中位數下結果分散越廣。</div>`;
+  goalState = {mc, target, labels: mc.pctl.map(x=>ym(x.m))};
+  renderGoalChart();
+}
+function renderGoalChart(){
+  if(!goalState) return;
+  $('goalChart').hidden = false;
+  const {mc, target, labels} = goalState, line = (label, data, color, extra = {}) => Object.assign({label, data, borderColor: color, borderWidth: 2, pointRadius: 0, tension: .2, fill: false}, extra);
+  goalChart = drawChart(goalChart, 'goalChart', {
+    type: 'line',
+    data: {labels, datasets: [
+      line('較好（90 百分位）', mc.pctl.map(x=>x.p90), '#4caf50', {borderWidth: 1}),
+      line('中位數', mc.pctl.map(x=>x.p50), cssVar('--accent')),
+      line('較差（10 百分位）', mc.pctl.map(x=>x.p10), '#e57373', {borderWidth: 1}),
+      line('目標', labels.map(()=>target), cssVar('--muted'), {borderDash: [6, 4], borderWidth: 1})]},
+    options: {aspectRatio: window.innerWidth < 700 ? 1.4 : 300 / 90, interaction: {mode: 'index', intersect: false},
+      scales: {y: {ticks: {display: !privacyOn}}},
+      plugins: {tooltip: {callbacks: {label: ctx => `${ctx.dataset.label}：${privacyOn ? MASK : 'NT$ ' + fmtMoney(ctx.parsed.y, 0)}`}}}}
+  });
+}

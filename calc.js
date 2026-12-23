@@ -176,6 +176,8 @@ function insertReconTx(p, coin, plan, extra){
   }else p.txs.push(tx);
   return tx;
 }
+// 未實現損益 %（市值相對成本）
+function pnlPct(value, cost){ return cost > 0 ? (value - cost) / cost * 100 : null; }
 function sortTxs(txs){ return txs.sort((a,b)=>a.date < b.date ? -1 : a.date > b.date ? 1 : 0); } // 穩定排序：同日保留輸入順序
 
 const STABLE_IDS = new Set(['tether','usd-coin','dai','first-digital-usd','true-usd','paypal-usd','binance-usd','ethena-usde']);
@@ -512,7 +514,7 @@ const IMP_FMT_LABEL = {bill: 'OKX 交易帳單', order: 'OKX 委託紀錄', max:
 /* ================= 通用 CSV（自訂欄位對應） ================= */
 // 欄位：date 日期時間、side 類型（或 sideFixed 固定類型）、sym 幣種代號（或 pair 交易對）、qty 數量、price 單價（或 total 總額）、fee 手續費
 // cur：金額幣別 USD（含 USDT 等穩定幣）或 TWD；feeIn：手續費單位 quote（同金額幣別）或 base（以幣計）；utc：時間是 UTC
-const GENERIC_FIELDS = ['date', 'side', 'sym', 'pair', 'qty', 'price', 'total', 'fee'];
+const GENERIC_FIELDS = ['date', 'side', 'sym', 'pair', 'qty', 'price', 'total', 'feeCur', 'fee'];
 const GENERIC_GUESS = {
   date: /^(date|time|datetime|timestamp|created|日期|時間|成交時間|交易時間)/i,
   side: /^(side|type|direction|action|operation|類型|方向|買賣|交易類型)/i,
@@ -521,10 +523,42 @@ const GENERIC_GUESS = {
   qty: /^(qty|quantity|amount|size|volume|executed|filled|數量|成交數量)/i,
   price: /^(price|rate|avg|單價|價格|成交價|成交均價)/i,
   total: /^(total|value|cost|funds|notional|總額|金額|成交金額|總價)/i,
+  feeCur: /^(fee ?(currency|coin|asset|unit)|commission ?asset|手續費(幣種|幣別|單位))/i,
   fee: /^(fee|commission|手續費)/i
 };
+// 常見交易所的預設欄位（依公開資料整理，沒有實際檔案驗證：套用後仍會顯示預覽讓使用者確認）
+const GENERIC_PRESETS = [
+  {name: 'Bybit 現貨成交紀錄', need: ['Spot Pairs', 'Direction', 'Filled Price', 'Filled Quantity'],
+   map: {date: 'Timestamp (UTC)', side: 'Direction', pair: 'Spot Pairs', qty: 'Filled Quantity', price: 'Filled Price', total: 'Filled Value', fee: 'Fees', feeCur: 'Fee Currency', utc: true}},
+  {name: 'Bitget 現貨成交紀錄', need: ['Trading pair', 'Direction', 'Price', 'Amount'],
+   map: {date: 'Date', side: 'Direction', pair: 'Trading pair', qty: 'Amount', price: 'Price', total: 'Total', fee: 'Fee', feeCur: 'Fee coin'}},
+  {name: 'Pionex 成交紀錄', need: ['symbol', 'side', 'price', 'amount'],
+   map: {date: 'date(UTC+0)', side: 'side', pair: 'symbol', qty: 'amount', price: 'price', fee: 'fee', feeCur: 'fee_coin', utc: true}},
+  {name: 'MAX 成交紀錄', need: ['市場', '方向', '價格', '數量'],
+   map: {date: '成交時間', side: '方向', pair: '市場', qty: '數量', price: '價格', total: '總額', fee: '手續費', feeCur: '手續費幣種'}},
+  {name: 'BitoPro 成交紀錄', need: ['交易對', '動作', '成交價格', '成交數量'],
+   map: {date: '時間', side: '動作', pair: '交易對', qty: '成交數量', price: '成交價格', fee: '手續費', feeCur: '手續費幣種'}}
+];
 // 依標題猜欄位：每個欄位用第一個符合的標題
-function guessGenericMap(header){
+// rows（可省略）：用前幾列資料判斷交易對是不是台幣計價
+function guessGenericMap(header, rows = []){
+  const m = guessGenericCols(header);
+  if(m.pair && rows.length){
+    const i = header.indexOf(m.pair), qs = rows.slice(0, 50).map(r=>splitPair(String(r[i] || ''))[1]).filter(Boolean);
+    if(qs.length && qs.filter(q=>q === 'TWD').length > qs.length / 2) m.cur = 'TWD';
+  }
+  return m;
+}
+function guessGenericCols(header){
+  const hs = header.map(x=>String(x).trim()), lower = hs.map(x=>x.toLowerCase());
+  const has = n => lower.includes(n.toLowerCase()), real = n => hs[lower.indexOf(n.toLowerCase())];
+  const preset = GENERIC_PRESETS.find(p=>p.need.every(has));
+  if(preset){
+    const m = {cur: 'USD', feeIn: 'quote', utc: !!preset.map.utc, sideFixed: '', preset: preset.name};
+    for(const f of GENERIC_FIELDS) if(preset.map[f] && has(preset.map[f])) m[f] = real(preset.map[f]);
+    if(!m.date){ const d = hs.find(x=>GENERIC_GUESS.date.test(x)); if(d) m.date = d; } // 時間欄名稱不同時用猜的
+    return m;
+  }
   const m = {cur: 'USD', feeIn: 'quote', utc: false, sideFixed: ''}, used = new Set();
   for(const f of GENERIC_FIELDS){
     const h = header.find(x=>!used.has(x) && GENERIC_GUESS[f].test(String(x).trim()));
@@ -573,8 +607,12 @@ function parseGenericCsv(header, rows, map){
     const time = genericTime(cell(I.date), !!map.utc);
     const sideRaw = I.side >= 0 ? cell(I.side) : map.sideFixed;
     const side = I.side >= 0 ? genericSide(sideRaw) : map.sideFixed;
-    let sym = I.sym >= 0 ? cell(I.sym).toUpperCase() : splitPair(cell(I.pair))[0];
+    let sym, quote = '';
+    if(I.sym >= 0) sym = cell(I.sym).toUpperCase();
+    else [sym, quote] = splitPair(cell(I.pair));
     sym = sym.replace(/[^A-Z0-9]/g, '');
+    // 交易對的計價幣要和選的金額幣別一致（例如 ETH/BTC 不能當美元）
+    if(quote && !(twd ? quote === 'TWD' : isUsdQuote(quote))){ sk.quote++; continue; }
     const qty = Math.abs(impNum(cell(I.qty).replace(/,/g, '')));
     if(!time || !sym || !(qty > 0)){ sk.other++; continue; }
     if(!side){ otherTypes[sideRaw || '(空白)'] = (otherTypes[sideRaw || '(空白)'] || 0) + 1; continue; }
@@ -583,7 +621,11 @@ function parseGenericCsv(header, rows, map){
     if(!(price > 0) && I.total >= 0) price = Math.abs(impNum(cell(I.total).replace(/,/g, ''))) / qty;
     if((side === 'buy' || side === 'sell') && !(price > 0)){ sk.other++; continue; }
     let fee = I.fee >= 0 ? Math.abs(impNum(cell(I.fee).replace(/,/g, ''))) : 0;
-    if(map.feeIn === 'base') fee *= price;
+    const fc = I.feeCur >= 0 ? cell(I.feeCur).toUpperCase() : '';
+    if(fc){ // 有手續費幣種欄：以幣計就換成金額，其他幣（如 BNB、點數）不計
+      if(fc === sym) fee *= price;
+      else if(!(twd ? fc === 'TWD' : isUsdQuote(fc))){ if(fee > 0) sk.feeOther++; fee = 0; }
+    }else if(map.feeIn === 'base') fee *= price;
     const key = r.join('\u0001'); seen[key] = (seen[key] || 0) + 1; // 完全相同的列用出現次數區分
     recs.push({src: 'csv:' + key.slice(0, 300) + '#' + seen[key], time, date: time.slice(0, 10), sym, side, qty,
                priceUsd: price, feeUsd: side === 'buy' || side === 'sell' || side === 'in' ? fee : 0, twd,
@@ -660,6 +702,74 @@ function amtEstimate({overseasNet = 0, netIncome = 0, regularTax = 0, threshold 
   const basic = Math.max(0, netIncome) + included;
   const basicTax = Math.max(0, (basic - exemption) * rate);
   return {overseas, included, basic, basicTax, due: Math.max(0, basicTax - Math.max(0, regularTax))};
+}
+
+/* ================= 年度報表 ================= */
+// items：[{txs}]（所有投資組合）。回傳每個幣的年末數量／成本（依交易推算）、當年投入、賣出收入、已實現損益、手續費與收益所得
+function annualSummary(items, year, method, rb){
+  const y = String(year), start = `${y}-01-01`, end = `${y}-12-31`, coins = {};
+  for(const {txs} of items){
+    const full = calcTxs(txs, method, rb), endS = calcTxs(txs.filter(t=>t.date <= end), method, rb);
+    for(const id of new Set([...Object.keys(full), ...Object.keys(endS)])){
+      const c = coins[id] || (coins[id] = {coin: id, endQty: 0, endCost: 0, invested: 0, proceeds: 0, sells: 0, realized: 0, fee: 0, income: 0, txCount: 0});
+      if(endS[id]){ c.endQty += endS[id].qty; c.endCost += endS[id].cost; }
+      const s = full[id];
+      if(!s) continue;
+      const yr = s.years[y];
+      if(yr){ c.proceeds += yr.proceeds; c.sells += yr.sells; c.realized += yr.realized; c.fee += yr.fee; c.income += yr.income || 0; }
+      for(const [d, v] of s.flows) if(d >= start && d <= end && v < 0) c.invested -= v;
+    }
+    for(const t of txs) if(t.date >= start && t.date <= end && coins[t.coin]) coins[t.coin].txCount++;
+  }
+  const list = Object.values(coins).filter(c=>c.txCount || c.endQty > 1e-12).sort((a, b)=>b.endCost - a.endCost || b.invested - a.invested);
+  const total = {endCost: 0, invested: 0, proceeds: 0, sells: 0, realized: 0, fee: 0, income: 0, txCount: 0};
+  for(const c of list) for(const k in total) total[k] += c[k];
+  return {coins: list, total};
+}
+// 某一年的期初／期末資產（歷史走勢）：期初用前一年最後一筆（沒有就用當年第一筆）
+function yearValuePoints(history, year){
+  const y = String(year);
+  const prev = history.filter(h=>h.date < `${y}-01-01`), cur = history.filter(h=>h.date.slice(0, 4) === y);
+  if(!cur.length) return null;
+  return {start: prev.length ? prev[prev.length - 1] : cur[0], end: cur[cur.length - 1], pts: [...(prev.length ? [prev[prev.length - 1]] : []), ...cur]};
+}
+
+/* ================= 目標試算 ================= */
+// 每月月底投入 monthly，年報酬 r（小數）以月複利計：回傳達到 target 需要的月數（0 = 已達成；超過 maxMonths 回傳 null）
+function goalMonths(start, monthly, r, target, maxMonths = 1200){
+  if(start >= target) return 0;
+  const g = Math.pow(1 + r, 1 / 12);
+  let v = start;
+  for(let m = 1; m <= maxMonths; m++){ v = v * g + monthly; if(v >= target) return m; }
+  return null;
+}
+function mulberry32(seed){
+  return ()=>{ seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+}
+// 蒙地卡羅：每月報酬為對數常態（中位數年報酬 r、年化波動 sigma），月底投入 monthly
+// 回傳每月的 10／50／90 百分位、到第 m 個月為止達成目標的機率 hit[m]、達成時間的中位數（月，達不到一半回傳 null）
+function goalMonteCarlo({start, monthly, r, sigma, target, months, paths = 1000, seed = 1}){
+  const rand = mulberry32(seed), mu = Math.log(1 + r) / 12, sd = sigma / Math.sqrt(12);
+  const vals = Array.from({length: months + 1}, ()=>new Float64Array(paths));
+  const firstHit = new Int32Array(paths).fill(-1);
+  for(let p = 0; p < paths; p++){
+    let v = start;
+    vals[0][p] = v;
+    if(v >= target) firstHit[p] = 0;
+    for(let m = 1; m <= months; m++){
+      const u1 = Math.max(rand(), 1e-12), u2 = rand();
+      const z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+      v = v * Math.exp(mu + sd * z) + monthly;
+      vals[m][p] = v;
+      if(firstHit[p] < 0 && v >= target) firstHit[p] = m;
+    }
+  }
+  const q = (arr, f) => arr[Math.min(arr.length - 1, Math.floor(f * arr.length))];
+  const pctl = vals.map((a, m)=>{ const s = Float64Array.from(a).sort(); return {m, p10: q(s, .1), p50: q(s, .5), p90: q(s, .9)}; });
+  const hit = [];
+  for(let m = 0; m <= months; m++){ let n = 0; for(let p = 0; p < paths; p++) if(firstHit[p] >= 0 && firstHit[p] <= m) n++; hit.push(n / paths); }
+  const medianHit = hit.findIndex(h=>h >= .5);
+  return {pctl, hit, medianHit: medianHit < 0 ? null : medianHit};
 }
 
 /* ================= 標籤（策略分類） ================= */

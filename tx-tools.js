@@ -511,3 +511,68 @@ function useWorkerAsProxy(){
   if(acctReady()){ exchProxy = v; renderAccounts(); }
   renderWorkerStatus('已把 Worker 設為交易所 API 的代理伺服器：' + v);
 }
+
+/* ================= 年度報表 ================= */
+function reportYears(){
+  const ys = new Set(taxYears(taxItems()));
+  for(const p of portfolios) for(const t of p.txs) ys.add(t.date.slice(0, 4));
+  for(const h of getHistory()) ys.add(h.date.slice(0, 4));
+  return [...ys].sort().reverse();
+}
+function renderReportForm(){
+  const ys = reportYears(), sel = $('report-year'), prev = sel.value;
+  $('tx-report-wrap').hidden = !ys.length;
+  sel.innerHTML = ys.map(y=>`<option value="${y}">${y}</option>`).join('');
+  if(ys.includes(prev)) sel.value = prev;
+}
+// 報表 HTML（獨立頁面，含列印樣式）
+function annualReportHtml(year){
+  const y = String(year), money = v => fmtMoney(v, 0), signed = v => fmtSigned(v, 0);
+  const sum = annualSummary(portfolios.map(p=>({txs: p.txs})), y, costMethod, rewardBasis);
+  const tax = taxYearReport(taxItems(), y);
+  const hist = getHistory(), vp = yearValuePoints(hist, y), rate = fxState.rate || FX_DEFAULT;
+  const twdOf = h => h.twd > 0 ? h.twd : h.value * rate;
+  let perf = '<p class="muted">這一年沒有資產走勢紀錄。</p>';
+  if(vp){
+    const pts = vp.pts.map(h=>({date: h.date, v: twdOf(h)}));
+    const tw = pts.length > 1 ? twrIndex(pts, dailyNetInflows(), true) : {idx: [1]};
+    const twr = (tw.idx[tw.idx.length - 1] - 1) * 100, dd = maxDrawdown(pts.map(p=>p.v));
+    const net = [...dailyNetInflows()].filter(([d])=>d > vp.start.date && d <= vp.end.date).reduce((t, [, v])=>t + v, 0);
+    const v0 = twdOf(vp.start), v1 = twdOf(vp.end);
+    perf = `<table><tr><th>期初資產（${vp.start.date}）</th><td>NT$ ${money(v0)}</td></tr><tr><th>期末資產（${vp.end.date}）</th><td>NT$ ${money(v1)}</td></tr>
+      <tr><th>資產變化</th><td>${signed(v1 - v0)}（${fmtPct(v0 > 0 ? (v1 / v0 - 1) * 100 : 0)}）</td></tr>
+      <tr><th>淨投入（交易紀錄的買入、轉入減賣出、轉出）</th><td>${signed(net)}</td></tr>
+      <tr><th>扣除資金進出的報酬（時間加權）</th><td>${fmtPct(twr)}</td></tr>
+      <tr><th>期間最大回撤</th><td>${fmtPct(dd.dd * 100)}</td></tr></table>
+      ${hist.some(h=>h.date.slice(0, 4) === y && h.est) ? '<p class="muted">部分日子是從交易紀錄回推的估計值。</p>' : ''}`;
+  }
+  const T = sum.total;
+  const coinRows = sum.coins.map(c=>`<tr><td>${esc(coinSymbol(c.coin))}</td><td>${c.txCount}</td><td>${money(c.invested)}</td><td>${money(c.proceeds)}</td>
+    <td class="${c.realized > 0 ? 'up' : c.realized < 0 ? 'down' : ''}">${signed(c.realized)}</td><td>${money(c.income)}</td><td>${fmtQty(+c.endQty.toPrecision(10))}</td><td>${money(c.endCost)}</td></tr>`).join('');
+  const reg = r => tax.sum[r];
+  const taxRow = (r, label) => reg(r).count || reg(r).rewards ? `<tr><th>${label}</th><td>${reg(r).count} 筆</td><td>${money(reg(r).proceeds)}</td><td>${money(reg(r).cost)}</td><td>${signed(reg(r).net)}</td><td>${money(reg(r).income)}${reg(r).noValue ? `（${reg(r).noValue} 筆無市價）` : ''}</td></tr>` : '';
+  return `<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8"><title>${y} 年度加密資產報表</title>
+<style>body{font-family:system-ui,"Microsoft JhengHei",sans-serif;margin:24px;color:#222;font-size:14px}h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:22px 0 8px;border-bottom:1px solid #ccc;padding-bottom:4px}
+table{border-collapse:collapse;width:100%;margin:6px 0}th,td{border:1px solid #ddd;padding:5px 8px;text-align:right}th:first-child,td:first-child{text-align:left}th{background:#f4f4f4}
+.muted{color:#777;font-size:12px}.up{color:#0a7d32}.down{color:#c62828}.kv{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px}.kv div{border:1px solid #ddd;padding:8px;border-radius:6px}.kv b{display:block;font-size:17px;margin-top:2px}
+.noprint{margin-bottom:14px}@media print{.noprint{display:none}body{margin:0}h2{break-after:avoid}tr{break-inside:avoid}}</style></head><body>
+<div class="noprint"><button onclick="print()">列印／另存為 PDF</button></div>
+<h1>${y} 年度加密資產報表</h1><div class="muted">產生於 ${fmtTime(Date.now())}｜${portfolios.length} 個投資組合合計｜成本計算：${COST_METHODS[costMethod]}｜收益成本：${REWARD_BASES[rewardBasis]}｜金額單位：新台幣</div>
+<h2>摘要</h2><div class="kv"><div>當年投入<b>NT$ ${money(T.invested)}</b></div><div>賣出收入<b>NT$ ${money(T.proceeds)}</b></div>
+<div>已實現損益<b class="${T.realized >= 0 ? 'up' : 'down'}">${signed(T.realized)}</b></div><div>收益所得（有市價的）<b>NT$ ${money(T.income)}</b></div>
+<div>交易手續費（賣出）<b>NT$ ${money(T.fee)}</b></div><div>年末持倉成本<b>NT$ ${money(T.endCost)}</b></div></div>
+<h2>資產與績效</h2>${perf}
+<h2>各幣種</h2><table><thead><tr><th>幣種</th><th>交易筆數</th><th>投入</th><th>賣出收入</th><th>已實現損益</th><th>收益所得</th><th>年末數量</th><th>年末成本</th></tr></thead><tbody>${coinRows || '<tr><td colspan="8">這一年沒有交易紀錄。</td></tr>'}</tbody></table>
+<p class="muted">年末數量與成本依交易紀錄推算；沒有交易紀錄、只有手動輸入持倉的幣不在表內。</p>
+<h2>報稅參考</h2><table><thead><tr><th>所在地</th><th>處分</th><th>成交收入</th><th>成本</th><th>所得淨額</th><th>收益所得</th></tr></thead><tbody>
+${taxRow('overseas', '境外（海外所得）') + taxRow('domestic', '境內') || '<tr><td colspan="6">這一年沒有處分或收益紀錄。</td></tr>'}</tbody></table>
+<p class="muted">只是整理數字，不是稅務建議；申報前請以財政部公告或會計師意見為準。明細可在「台灣報稅輔助」下載 CSV。</p>
+</body></html>`;
+}
+function openAnnualReport(){
+  const y = $('report-year').value;
+  if(!y) return;
+  const w = window.open('', '_blank');
+  if(!w){ downloadBlob(`crypto_report_${y}.html`, new Blob([annualReportHtml(y)], {type: 'text/html'})); return; } // 被擋彈出視窗時改成下載
+  w.document.open(); w.document.write(annualReportHtml(y)); w.document.close();
+}

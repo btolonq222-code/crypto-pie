@@ -1,7 +1,7 @@
 // 加密貨幣資產配置圓餅圖：Cloudflare Worker（背景提醒 + 交易所 API 代理）
 //
 // 功能
-//  1. GET/POST /?url=<Binance 或 OKX 的 API 網址>：代理交易所 API（Binance 擋瀏覽器直接呼叫）
+//  1. GET/POST /?url=<Binance、OKX 或 Solana 官方節點的網址>：代理（Binance 擋瀏覽器直接呼叫、Solana 官方節點拒絕瀏覽器請求）
 //  2. POST /config：網頁送來提醒、持有數量、定期定額與推播設定（需要密鑰）
 //     GET  /state ：網頁讀回 Worker 觸發過的提醒（需要密鑰）
 //     POST /run   ：立刻檢查一次（需要密鑰，測試用）
@@ -14,7 +14,7 @@
 // 免費方案的 KV 每天可寫 1000 次：狀態只在有變化時寫入（最多每小時記一次「最後檢查時間」）。
 
 const PROXY_HEADERS = ['x-mbx-apikey', 'ok-access-key', 'ok-access-sign', 'ok-access-timestamp', 'ok-access-passphrase', 'content-type'];
-const PROXY_RE = /^https:\/\/(api\.binance\.com|www\.okx\.com)\//;
+const PROXY_RE = /^https:\/\/(api\.binance\.com|www\.okx\.com|api\.mainnet-beta\.solana\.com)\//; // Solana：官方節點不接受瀏覽器請求
 export const CHG_REARM = 24 * 60 * 60 * 1000; // 漲跌幅提醒觸發 24 小時後重新啟用（和網頁一致）
 const LAST_RUN_GAP = 60 * 60 * 1000;
 const MAX_EVENTS = 30;
@@ -73,7 +73,7 @@ export function driftOf(pf, prices){
 const fmt = (v, d = 2) => Number(v).toLocaleString('en-US', {maximumFractionDigits: d});
 const fmtPct = v => (v > 0 ? '+' : '') + v.toFixed(2) + '%';
 const symOf = (cfg, id) => (cfg.symbols && cfg.symbols[id]) || String(id || '').toUpperCase();
-const ALERT_TITLE = {drift: '配置提醒', chg: '漲跌提醒', total: '價格提醒', coin: '價格提醒'};
+const ALERT_TITLE = {drift: '配置提醒', share: '配置提醒', chg: '漲跌提醒', pnl: '損益提醒', total: '價格提醒', coin: '價格提醒'};
 
 // 檢查一次：回傳 {messages, state}（state 是新的物件，不改動傳入的）
 export function evaluate(cfg, prices, oldState, now){
@@ -92,6 +92,11 @@ export function evaluate(cfg, prices, oldState, now){
       cur = a.coin ? (prices[a.coin] && typeof prices[a.coin].chg24 === 'number' ? prices[a.coin].chg24 : null) : tot.chg24;
       if(cur === null || !isFinite(cur)) continue;
       hit = a.op === 'up' ? cur >= a.value : a.op === 'down' ? -cur >= a.value : Math.abs(cur) >= a.value;
+    }else if(a.kind === 'pnl' || a.kind === 'share'){
+      if(!tot.complete || !(tot.twd > 0)) continue;
+      if(a.kind === 'pnl'){ if(!(cfg.cost && cfg.cost.complete && cfg.cost.total > 0)) continue; cur = (tot.twd - cfg.cost.total) / cfg.cost.total * 100; }
+      else { const p = prices[a.coin], q = (cfg.holdings || {})[a.coin] || 0; if(!p || !(p.twd > 0)) continue; cur = q * p.twd / tot.twd * 100; }
+      hit = a.op === 'above' ? cur >= a.value : cur <= a.value;
     }else if(a.kind === 'drift'){
       const d = driftOf((cfg.pfs || []).find(p=>p.id === a.pf), prices);
       if(!d) continue;
@@ -104,7 +109,7 @@ export function evaluate(cfg, prices, oldState, now){
     }
     if(!hit) continue;
     state.fired[a.id] = {at: now, value: cur, ...(hitCoin ? {hitCoin} : {})};
-    const detail = a.kind === 'chg' ? `目前 ${fmtPct(cur)}` : a.kind === 'drift' ? `目前 ${symOf(cfg, hitCoin)} 偏離 ${cur.toFixed(2)}%`
+    const detail = a.kind === 'chg' || a.kind === 'pnl' ? `目前 ${fmtPct(cur)}` : a.kind === 'share' ? `目前 ${cur.toFixed(2)}%` : a.kind === 'drift' ? `目前 ${symOf(cfg, hitCoin)} 偏離 ${cur.toFixed(2)}%`
       : `目前 ${a.cur === 'USD' ? 'US$' : 'NT$'} ${fmt(cur, cur < 1 ? 8 : 2)}`;
     if(cfg.alertsPush !== false) messages.push(`🔔 ${ALERT_TITLE[a.kind] || '提醒'}：${a.desc || a.id}（${detail}）`);
     state.events.push({at: now, type: 'alert', id: a.id, value: cur});
@@ -157,7 +162,7 @@ export function sanitizeConfig(c){
   const num = v => (isFinite(Number(v)) ? Number(v) : 0);
   const map = m => Object.fromEntries(Object.entries(m && typeof m === 'object' ? m : {}).filter(([k, v])=>/^[a-z0-9-]{1,80}$/.test(k) && isFinite(Number(v))).map(([k, v])=>[k, Number(v)]));
   const str = (v, n = 200) => String(v == null ? '' : v).slice(0, n);
-  const alerts = (Array.isArray(c.alerts) ? c.alerts : []).slice(0, 200).filter(a=>a && a.id && ['total', 'coin', 'drift', 'chg'].includes(a.kind))
+  const alerts = (Array.isArray(c.alerts) ? c.alerts : []).slice(0, 200).filter(a=>a && a.id && ['total', 'coin', 'drift', 'chg', 'pnl', 'share'].includes(a.kind))
     .map(a=>({id: str(a.id, 40), kind: a.kind, coin: a.coin ? str(a.coin, 80) : null, pf: a.pf ? str(a.pf, 40) : null, op: str(a.op, 10), cur: str(a.cur, 5),
               value: num(a.value), armedAt: num(a.armedAt), desc: str(a.desc)}));
   const pfs = (Array.isArray(c.pfs) ? c.pfs : []).slice(0, 50).map(p=>({id: str(p.id, 40), name: str(p.name, 60), hold: map(p.hold), target: map(p.target)}));

@@ -37,24 +37,50 @@ function parseBinanceBalances({spot, funding, earn} = {}){
 const EVM_RE = /^0x[0-9a-fA-F]{40}$/;
 const tk = (sym, coin, addr, dec) => ({sym, coin, addr, dec});
 const USDT = 'tether', USDC = 'usd-coin';
+// 內建代幣的合約都用鏈上 symbol()/decimals() 核對過；WETH、WBNB 視同原生幣
+const SOL_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const XPUB_RE = /^xpub[1-9A-HJ-NP-Za-km-z]{100,112}$/;
 const WALLET_CHAINS = {
-  btc: {label: 'Bitcoin', coin: 'bitcoin', sym: 'BTC', re: /^(bc1[02-9ac-hj-np-z]{11,71}|[13][1-9A-HJ-NP-Za-km-z]{25,34})$/},
+  btc: {label: 'Bitcoin', coin: 'bitcoin', sym: 'BTC', re: /^(bc1[02-9ac-hj-np-z]{11,71}|[13][1-9A-HJ-NP-Za-km-z]{25,34}|xpub[1-9A-HJ-NP-Za-km-z]{100,112})$/},
   eth: {label: 'Ethereum', coin: 'ethereum', sym: 'ETH', re: EVM_RE, evm: true,
         rpc: ['https://ethereum-rpc.publicnode.com', 'https://eth.drpc.org'],
-        tokens: [tk('USDT', USDT, '0xdAC17F958D2ee523a2206206994597C13D831ec7', 6), tk('USDC', USDC, '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48', 6)]},
+        tokens: [tk('USDT', USDT, '0xdAC17F958D2ee523a2206206994597C13D831ec7', 6), tk('USDC', USDC, '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48', 6),
+                 tk('WBTC', 'wrapped-bitcoin', '0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599', 8), tk('WETH', 'ethereum', '0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2', 18),
+                 tk('DAI', 'dai', '0x6B175474E89094C44Da98b954EedeAC495271d0F', 18), tk('LINK', 'chainlink', '0x514910771AF9Ca656af840dff83E8264EcF986CA', 18),
+                 tk('UNI', 'uniswap', '0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984', 18), tk('stETH', 'staked-ether', '0xae7ab96520DE3A18E5e111B5EaAb095312D7fE84', 18),
+                 tk('SHIB', 'shiba-inu', '0x95aD61b0a150d79219dCF64E1E6Cc01f0B64C4cE', 18), tk('PEPE', 'pepe', '0x6982508145454Ce325dDbE47a25d4ec3d2311933', 18),
+                 tk('ONDO', 'ondo-finance', '0xfAbA6f8e4a5E8Ab82F62fe7C39859FA577269BE3', 18), tk('AAVE', 'aave', '0x7Fc66500c84A76Ad7e9c93437bFc5Ac33E2DDaE9', 18)]},
   arb: {label: 'Arbitrum One', coin: 'ethereum', sym: 'ETH', re: EVM_RE, evm: true,
         rpc: ['https://arbitrum-one-rpc.publicnode.com', 'https://arb1.arbitrum.io/rpc'],
-        tokens: [tk('USDT', USDT, '0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9', 6), tk('USDC', USDC, '0xaf88d065e77c8cC2239327C5EDb3A432268e5831', 6)]},
+        tokens: [tk('USDT', USDT, '0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9', 6), tk('USDC', USDC, '0xaf88d065e77c8cC2239327C5EDb3A432268e5831', 6),
+                 tk('ARB', 'arbitrum', '0x912CE59144191C1204E64559FE8253a0e49E6548', 18), tk('WETH', 'ethereum', '0x82aF49447D8a07e3bd95BD0d56f35241523fBab1', 18),
+                 tk('WBTC', 'wrapped-bitcoin', '0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f', 8), tk('DAI', 'dai', '0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1', 18),
+                 tk('LINK', 'chainlink', '0xf97f4df75117a78c1A5a0DBb814Af92458539FB4', 18), tk('GMX', 'gmx', '0xfc5A1A6EB076a2C7aD06eD22C90d7E710E35ad0a', 18)]},
   base: {label: 'Base', coin: 'ethereum', sym: 'ETH', re: EVM_RE, evm: true,
          rpc: ['https://base-rpc.publicnode.com', 'https://mainnet.base.org'],
-         tokens: [tk('USDC', USDC, '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', 6)]},
+         tokens: [tk('USDC', USDC, '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', 6), tk('WETH', 'ethereum', '0x4200000000000000000000000000000000000006', 18),
+                  tk('cbBTC', 'coinbase-wrapped-btc', '0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf', 8), tk('DAI', 'dai', '0x50c5725949A6F0c72E6C4a641F24049A917DB0Cb', 18),
+                  tk('AERO', 'aerodrome-finance', '0x940181a94A35A4569E4529A3CDfB74e38FD98631', 18), tk('cbETH', 'coinbase-wrapped-staked-eth', '0x2Ae3F1Ec7F1F5012CFEab0185bfc7aa3cf0DEc22', 18)]},
   bsc: {label: 'BNB Smart Chain', coin: 'binancecoin', sym: 'BNB', re: EVM_RE, evm: true,
         rpc: ['https://bsc-rpc.publicnode.com', 'https://bsc-dataseed.bnbchain.org'],
-        tokens: [tk('USDT', USDT, '0x55d398326f99059fF775485246999027B3197955', 18), tk('USDC', USDC, '0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d', 18)]},
+        tokens: [tk('USDT', USDT, '0x55d398326f99059fF775485246999027B3197955', 18), tk('USDC', USDC, '0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d', 18),
+                 tk('ETH', 'ethereum', '0x2170Ed0880ac9A755fd29B2688956BD959F933F8', 18), tk('BTCB', 'binance-bitcoin', '0x7130d2A12B9BCbFAe4f2634d864A1Ee1Ce3Ead9c', 18),
+                 tk('CAKE', 'pancakeswap-token', '0x0E09FaBB73Bd3Ade0a17ECC321fD13a19e81cE82', 18), tk('WBNB', 'binancecoin', '0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c', 18),
+                 tk('FDUSD', 'first-digital-usd', '0xc5f0f7b66764F6ec8C8Dff7BA683102295E16409', 18)]},
   polygon: {label: 'Polygon', coin: 'polygon-ecosystem-token', sym: 'POL', re: EVM_RE, evm: true,
             rpc: ['https://polygon-bor-rpc.publicnode.com', 'https://polygon.drpc.org'],
-            tokens: [tk('USDT', USDT, '0xc2132D05D31c914a87C6611C10748AEb04B58e8F', 6), tk('USDC', USDC, '0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359', 6)]},
-  sol: {label: 'Solana', coin: 'solana', sym: 'SOL', re: /^[1-9A-HJ-NP-Za-km-z]{32,44}$/},
+            tokens: [tk('USDT', USDT, '0xc2132D05D31c914a87C6611C10748AEb04B58e8F', 6), tk('USDC', USDC, '0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359', 6),
+                     tk('WETH', 'ethereum', '0x7ceB23fD6bC0adD59E62ac25578270cFf1b9f619', 18), tk('WBTC', 'wrapped-bitcoin', '0x1BFD67037B42Cf73acF2047067bd4F2C47D9BfD6', 8),
+                     tk('DAI', 'dai', '0x8f3Cf7ad23Cd3CaDbD9735AFf958023239c6A063', 18), tk('LINK', 'chainlink', '0x53E0bca35eC356BD5ddDFebbD1Fc0fD03FaBad39', 18),
+                     tk('AAVE', 'aave', '0xD6DF932A45C0f255f85145f286eA0b292B21C90B', 18)]},
+  // Solana 代幣（SPL）只能逐一用 mint 查（公開節點不開放整個錢包的查詢），所以限定常見代幣與自訂代幣
+  // 官方節點會拒絕瀏覽器的請求（看 Origin），所以要用自己的 RPC（sol_rpc）或透過代理伺服器（solSplRpc）
+  sol: {label: 'Solana', coin: 'solana', sym: 'SOL', re: SOL_RE, spl: true,
+        tokens: [tk('USDC', USDC, 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', 6), tk('USDT', USDT, 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', 6),
+                 tk('JUP', 'jupiter-exchange-solana', 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN', 6), tk('BONK', 'bonk', 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263', 5),
+                 tk('JitoSOL', 'jito-staked-sol', 'J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn', 9), tk('mSOL', 'msol', 'mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So', 9),
+                 tk('PYTH', 'pyth-network', 'HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3', 6), tk('WIF', 'dogwifcoin', 'EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm', 6),
+                 tk('RAY', 'raydium', '4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R', 6)]},
   tron: {label: 'TRON', coin: 'tron', sym: 'TRX', re: /^T[1-9A-HJ-NP-Za-km-z]{33}$/,
          tokens: [tk('USDT', USDT, 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t', 6)]}
 };
@@ -63,9 +89,9 @@ function walletAddrOk(chain, addr){
   if(chain === 'evm') return EVM_RE.test(String(addr || '').trim());
   const c = WALLET_CHAINS[chain]; return !!c && c.re.test(String(addr || '').trim());
 }
-// 自訂 ERC-20 代幣：{addr 合約, coin CoinGecko ID, dec 小數位數, sym}
-function normalizeToken(t){
-  if(!t || !EVM_RE.test(t.addr) || !t.coin) return null;
+// 自訂代幣：{addr 合約（Solana 是 mint）, coin CoinGecko ID, dec 小數位數, sym}
+function normalizeToken(t, chain = 'eth'){
+  if(!t || !(chain === 'sol' ? SOL_RE : EVM_RE).test(t.addr) || !t.coin) return null;
   const dec = Math.round(Number(t.dec));
   if(!(dec >= 0 && dec <= 36)) return null;
   return {addr: t.addr, coin: String(t.coin), dec, sym: String(t.sym || '').slice(0, 15)};
@@ -103,6 +129,18 @@ function parseEvmBatch(res, chain, tokens){
   return out;
 }
 // TronGrid /v1/accounts/{addr}：{data:[{balance: sun, trc20:[{合約: 數量字串}]}]}；沒啟用的帳戶 data 是空陣列
+// getTokenAccountsByOwner（jsonParsed）→ 數量合計（一個 mint 可能有多個帳戶）
+function parseSplAccounts(j){
+  if(!j || !j.result || !Array.isArray(j.result.value)) return null;
+  let t = 0;
+  for(const a of j.result.value){
+    const ta = a && a.account && a.account.data && a.account.data.parsed && a.account.data.parsed.info && a.account.data.parsed.info.tokenAmount;
+    if(ta){ const v = decStrToUnits(ta.amount, Number(ta.decimals) || 0); if(v > 0) t += v; }
+  }
+  return t;
+}
+// blockchain.info multiaddr（xpub）：{wallet: {final_balance: sat}}
+function parseBcInfoMulti(j){ const v = j && j.wallet && j.wallet.final_balance; return typeof v === 'number' ? v / 1e8 : null; }
 function parseTronAccount(j, tokens){
   if(!j || !Array.isArray(j.data)) return null;
   const a = j.data[0] || {}, out = {tron: (Number(a.balance) || 0) / 1e6};
@@ -129,12 +167,32 @@ function lamportsToSol(j){ const v = j && j.result && j.result.value; return typ
 function normalizeWallet(w){
   if(!w || !WALLET_CHAINS[w.chain] || !walletAddrOk(w.chain, w.addr)) return null;
   const o = {id: w.id ? String(w.id) : newPfId(), chain: w.chain, addr: String(w.addr).trim(), label: String(w.label || '').slice(0, 30), pfId: String(w.pfId || '')};
-  const tokens = WALLET_CHAINS[w.chain].evm && Array.isArray(w.tokens) ? w.tokens.map(normalizeToken).filter(Boolean) : [];
-  if(tokens.length) o.tokens = tokens; // 自訂 ERC-20 代幣
+  const ch = WALLET_CHAINS[w.chain];
+  const tokens = (ch.evm || ch.spl) && Array.isArray(w.tokens) ? w.tokens.map(t=>normalizeToken(t, w.chain)).filter(Boolean) : [];
+  if(tokens.length) o.tokens = tokens; // 自訂代幣（ERC-20、SPL）
   return o;
 }
 let wallets = (loadJSON('wallets', []) || []).map(normalizeWallet).filter(Boolean);           // 會備份、雲端同步（地址是公開資訊）
-let exchKeys = (loadJSON('exch_keys', []) || []).filter(k=>k && k.key && k.secret && (k.ex === 'okx' || k.ex === 'binance')); // 不備份、不同步
+// 交易所金鑰（不備份、不同步）。設了密碼時存成 exch_keys_enc（AES-GCM，PBKDF2 20 萬次），
+// 開網頁後要輸入密碼解鎖；鎖定時 exchKeys 是空的，畫面用 exchMeta（不含金鑰）顯示。
+const validExchKey = k => k && k.key && k.secret && (k.ex === 'okx' || k.ex === 'binance');
+let exchEnc = loadJSON('exch_keys_enc', null);
+let exchKeys = exchEnc ? [] : (loadJSON('exch_keys', []) || []).filter(validExchKey);
+let exchPassMem = '';              // 解鎖後留在記憶體，新增／刪除時用來重新加密
+let exchLocked = !!exchEnc;
+const exchMetaOf = list => list.map(k=>({id: k.id, ex: k.ex, pfId: k.pfId, hint: `${k.key.slice(0, 4)}…${k.key.slice(-4)}`}));
+const exchSources = () => exchLocked ? (exchEnc && exchEnc.meta || []) : exchKeys;
+async function encryptJson(obj, pass){
+  const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({name: 'AES-GCM', iv}, await syncKey(pass, salt), new TextEncoder().encode(JSON.stringify(obj))));
+  return {enc: 'AES-GCM-PBKDF2', salt: b64(salt), iv: b64(iv), data: b64(ct)};
+}
+async function decryptJson(o, pass){
+  let pt;
+  try{ pt = await crypto.subtle.decrypt({name: 'AES-GCM', iv: unb64(o.iv)}, await syncKey(pass, unb64(o.salt)), unb64(o.data)); }
+  catch(e){ throw new Error('密碼不正確'); }
+  return JSON.parse(new TextDecoder().decode(pt));
+}
 let exchProxy = localStorage.getItem('exch_proxy') || '';
 let acctBal = loadJSON('acct_balances', {}) || {}; // 來源 id → {ts, ids:{CoinGecko ID: 數量}, unk:{代號: 數量}, err}
 let acctAuto = localStorage.getItem('acct_auto') === '1';
@@ -143,7 +201,57 @@ let acctLastAuto = Math.max(0, ...Object.values(acctBal).map(b=>b && b.ts || 0))
 const ACCT_AUTO_GAP = 30*60*1000;
 const ACCT_DUST_TWD = 10; // 不在投資組合裡、價值低於這個的餘額（交易所的零頭）不列出
 function saveWallets(){ saveJSON('wallets', wallets); markLocalChange(); }
-function saveExchKeys(){ saveJSON('exch_keys', exchKeys); }
+async function saveExchKeys(){
+  if(!exchPassMem){ saveJSON('exch_keys', exchKeys); removeJSON('exch_keys_enc'); exchEnc = null; return; }
+  exchEnc = Object.assign(await encryptJson(exchKeys, exchPassMem), {meta: exchMetaOf(exchKeys)});
+  saveJSON('exch_keys_enc', exchEnc);
+  removeJSON('exch_keys'); // 明文一律清掉
+}
+async function setExchPassword(){
+  const p1 = $('exch-lock-pass').value, p2 = $('exch-lock-pass2').value;
+  if(p1.length < 8){ alert('密碼至少 8 個字元。'); return; }
+  if(p1 !== p2){ alert('兩次輸入的密碼不一樣。'); return; }
+  exchPassMem = p1;
+  await saveExchKeys();
+  $('exch-lock-pass').value = ''; $('exch-lock-pass2').value = '';
+  renderAccounts();
+  $('acct-status').textContent = '交易所金鑰已加密保存；之後每次開網頁要輸入密碼解鎖才會查詢交易所餘額。';
+}
+async function unlockExchKeys(){
+  const pass = $('exch-unlock-pass').value;
+  if(!exchEnc || !pass) return;
+  try{
+    exchKeys = (await decryptJson(exchEnc, pass)).filter(validExchKey);
+    exchPassMem = pass; exchLocked = false;
+    $('exch-unlock-pass').value = '';
+    renderAccounts();
+    refreshAccounts(false);
+  }catch(e){ alert(e.message); }
+}
+function lockExchKeys(){
+  if(!exchEnc) return;
+  exchKeys = []; exchPassMem = ''; exchLocked = true;
+  renderAccounts();
+}
+async function removeExchPassword(){
+  if(exchLocked){ alert('請先解鎖。'); return; }
+  if(!confirm('移除密碼後，交易所金鑰會改回不加密保存在這台裝置。確定嗎？')) return;
+  exchPassMem = '';
+  await saveExchKeys();
+  renderAccounts();
+}
+function renderExchLock(){
+  const el = $('exch-lock');
+  if(!el) return;
+  if(exchLocked) el.innerHTML = `<b>🔒 交易所金鑰已鎖定</b>：輸入密碼解鎖後才會查詢交易所餘額（鎖定期間仍顯示上次查到的結果）。
+    <input type="password" id="exch-unlock-pass" placeholder="密碼" autocomplete="current-password" aria-label="交易所金鑰密碼"> <button class="btn" onclick="unlockExchKeys()">解鎖</button>`;
+  else if(exchEnc) el.innerHTML = `🔓 金鑰已加密保存，目前已解鎖。 <button class="btn soft" onclick="lockExchKeys()">鎖定</button> <button class="btn soft" onclick="removeExchPassword()">移除密碼</button>`;
+  else el.innerHTML = `${exchKeys.length ? '⚠ 金鑰目前<b>沒有加密</b>。' : ''}設定密碼加密金鑰（建議）：
+    <input type="password" id="exch-lock-pass" placeholder="新密碼（至少 8 字元）" autocomplete="new-password" aria-label="新密碼">
+    <input type="password" id="exch-lock-pass2" placeholder="再輸入一次" autocomplete="new-password" aria-label="再輸入一次密碼">
+    <button class="btn soft" onclick="setExchPassword()">設定密碼</button>
+    <span class="muted" style="font-size:13px;">忘記密碼只能刪除金鑰重新新增。</span>`;
+}
 const acctPfOf = src => portfolios.find(p=>p.id === src.pfId) || null;
 const shortAddr = a => a.length > 16 ? a.slice(0, 8) + '…' + a.slice(-6) : a;
 const EXCH_LABEL = {okx: 'OKX', binance: 'Binance'};
@@ -177,17 +285,51 @@ async function fetchWalletBalance(w){
     if(!out) throw new Error('回應格式不對');
     return out;
   }
+  if(w.chain === 'sol'){
+    const v = lamportsToSol(await postJson(['https://solana-rpc.publicnode.com', 'https://api.mainnet-beta.solana.com'],
+      {jsonrpc: '2.0', id: 1, method: 'getBalance', params: [w.addr]}));
+    if(v === null || !(v >= 0)) throw new Error('回應格式不對');
+    const out = {solana: v}, fails = [];
+    let firstErr = '';
+    const rpc = solSplRpc();
+    if(!rpc){ out.__warn = 'SPL 代幣沒有查詢：要先設定 Solana RPC 或代理伺服器（見下方說明）'; return out; }
+    const gap = solRpc ? 150 : 1000; // 官方節點每秒約只能查一次
+    for(const t of [...ch.tokens, ...(w.tokens || [])]){
+      const body = {jsonrpc: '2.0', id: 1, method: 'getTokenAccountsByOwner', params: [w.addr, {mint: t.addr}, {encoding: 'jsonParsed'}]};
+      try{
+        let j;
+        try{ j = await postJson([rpc], body); }
+        catch(e){ if(!/429/.test(e.message)) throw e; await sleep(3000); j = await postJson([rpc], body); } // 被限流：等一下再試一次
+        const q = parseSplAccounts(j);
+        if(q > 0) out[t.coin] = (out[t.coin] || 0) + q;
+      }catch(e){ fails.push(t.sym || t.coin); if(!firstErr) firstErr = e.message; }
+      await sleep(gap);
+    }
+    if(fails.length) out.__warn = `${fails.join('、')} 查詢失敗（${firstErr}）`;
+    return out;
+  }
   let v = null;
-  if(w.chain === 'btc'){
+  if(w.chain === 'btc' && XPUB_RE.test(w.addr)){
+    const r = await apiFetch(`https://blockchain.info/multiaddr?active=${encodeURIComponent(w.addr)}&n=0&cors=true`, {retries: 1});
+    if(!r.ok) throw new Error(`blockchain.info 回應 HTTP ${r.status}`);
+    v = parseBcInfoMulti(await r.json());
+  }else if(w.chain === 'btc'){
     const r = await apiFetch(`https://mempool.space/api/address/${encodeURIComponent(w.addr)}`, {retries: 1});
     if(!r.ok) throw new Error(`mempool.space 回應 HTTP ${r.status}`);
     v = parseMempoolAddr(await r.json());
-  }else if(w.chain === 'sol'){
-    v = lamportsToSol(await postJson(['https://solana-rpc.publicnode.com', 'https://api.mainnet-beta.solana.com'],
-      {jsonrpc: '2.0', id: 1, method: 'getBalance', params: [w.addr]}));
   }
   if(v === null || !isFinite(v) || v < 0) throw new Error('回應格式不對');
   return {[ch.coin]: v};
+}
+// 查 Solana 代幣用的 RPC：自己設定的優先，其次透過代理伺服器轉送官方節點
+let solRpc = localStorage.getItem('sol_rpc') || '';
+function solSplRpc(){ return solRpc || (exchProxy ? proxied('https://api.mainnet-beta.solana.com/') : ''); }
+function saveSolRpc(){
+  const v = $('sol-rpc').value.trim();
+  if(v && !/^https:\/\//.test(v)){ alert('RPC 網址要用 https:// 開頭。'); return; }
+  solRpc = v;
+  if(v) localStorage.setItem('sol_rpc', v); else localStorage.removeItem('sol_rpc');
+  $('acct-status').textContent = v ? 'Solana RPC 已儲存。' : '已清除 Solana RPC' + (exchProxy ? '，會透過代理伺服器查詢代幣。' : '。');
 }
 // 自訂代幣：查合約的 decimals()
 async function fetchTokenDecimals(chain, addr){
@@ -198,10 +340,11 @@ async function fetchTokenDecimals(chain, addr){
 }
 async function addWalletToken(id){
   const w = wallets.find(x=>x.id === id);
-  if(!w || !WALLET_CHAINS[w.chain].evm) return;
-  const addr = (prompt(`在 ${WALLET_CHAINS[w.chain].label} 上要追蹤的代幣合約地址（0x 開頭）：`) || '').trim();
+  if(!w || !(WALLET_CHAINS[w.chain].evm || WALLET_CHAINS[w.chain].spl)) return;
+  const sol = w.chain === 'sol';
+  const addr = (prompt(sol ? '要追蹤的 Solana 代幣 mint 地址：' : `在 ${WALLET_CHAINS[w.chain].label} 上要追蹤的代幣合約地址（0x 開頭）：`) || '').trim();
   if(!addr) return;
-  if(!EVM_RE.test(addr)){ alert('合約地址格式不對。'); return; }
+  if(!(sol ? SOL_RE : EVM_RE).test(addr)){ alert(sol ? 'mint 地址格式不對。' : '合約地址格式不對。'); return; }
   if([...WALLET_CHAINS[w.chain].tokens, ...(w.tokens || [])].some(t=>t.addr.toLowerCase() === addr.toLowerCase())){ alert('這個代幣已經在追蹤了。'); return; }
   const q = (prompt('這個代幣的代號或 CoinGecko ID（例如 LINK 或 chainlink），用來對應價格：') || '').trim();
   if(!q) return;
@@ -212,10 +355,10 @@ async function addWalletToken(id){
     coin = m[q.toUpperCase()] && m[q.toUpperCase()].id;
   }
   if(!coin){ alert(`找不到「${q}」對應的幣種，請改填 CoinGecko ID。`); return; }
-  let dec;
-  try{ dec = await fetchTokenDecimals(w.chain, addr); }catch(e){ alert('查詢代幣資訊失敗：' + e.message); return; }
-  if(!confirm(`新增代幣：${getCoinDisplayName(coin)}\n合約 ${addr}\n小數位數 ${dec}\n\n要追蹤嗎？`)) return;
-  w.tokens = [...(w.tokens || []), normalizeToken({addr, coin, dec, sym: coinSymbol(coin)})];
+  let dec = 0;
+  if(!sol){ try{ dec = await fetchTokenDecimals(w.chain, addr); }catch(e){ alert('查詢代幣資訊失敗：' + e.message); return; } }
+  if(!confirm(`新增代幣：${getCoinDisplayName(coin)}\n${sol ? 'mint' : '合約'} ${addr}${sol ? '' : `\n小數位數 ${dec}`}\n\n要追蹤嗎？`)) return;
+  w.tokens = [...(w.tokens || []), normalizeToken({addr, coin, dec, sym: coinSymbol(coin)}, w.chain)];
   saveWallets();
   renderAccounts();
   refreshAccounts(false);
@@ -258,7 +401,7 @@ async function fetchBinanceBalances(k){
 }
 async function refreshAccounts(manual){
   if(acctBusy) return;
-  if(!wallets.length && !exchKeys.length){ if(manual) alert('請先新增錢包地址或交易所 API。'); return; }
+  if(!wallets.length && !exchKeys.length){ if(manual) alert(exchLocked ? '交易所金鑰已鎖定，請先輸入密碼解鎖。' : '請先新增錢包地址或交易所 API。'); return; }
   acctBusy = true;
   acctLastAuto = Date.now();
   const btn = $('acct-refresh'), st = $('acct-status');
@@ -267,7 +410,11 @@ async function refreshAccounts(manual){
   try{
     for(const w of wallets){
       st.textContent = `查詢 ${w.label || shortAddr(w.addr)}…`;
-      try{ acctBal[w.id] = {ts: Date.now(), ids: await fetchWalletBalance(w)}; }
+      try{
+        const ids = await fetchWalletBalance(w), warn = ids.__warn;
+        delete ids.__warn;
+        acctBal[w.id] = {ts: Date.now(), ids, ...(warn ? {warn} : {})};
+      }
       catch(e){ errs++; acctBal[w.id] = Object.assign({}, acctBal[w.id], {err: e.message, errTs: Date.now()}); }
     }
     await coinListReady;
@@ -286,7 +433,7 @@ async function refreshAccounts(manual){
       }catch(e){ errs++; acctBal[k.id] = Object.assign({}, acctBal[k.id], {err: e.message, errTs: Date.now()}); }
     }
     try{ saveJSON('acct_balances', acctBal); }catch(e){}
-    st.textContent = `${errs ? `⚠ 有 ${errs} 個來源查詢失敗。` : ''}已更新（${fmtTime(Date.now())}）`;
+    st.textContent = `${errs ? `⚠ 有 ${errs} 個來源查詢失敗。` : ''}已更新（${fmtTime(Date.now())}）${exchLocked ? '；交易所金鑰已鎖定，沒有查詢交易所' : ''}`;
     if(acctAuto) applyAccountBalances(null, null, true);
   }finally{
     acctBusy = false;
@@ -305,7 +452,7 @@ function accountTotals(){
     for(const [id, q] of Object.entries(b.ids)){ const x = m[id] || (m[id] = {qty: 0, srcs: []}); x.qty += q; x.srcs.push(name); }
   };
   for(const w of wallets) add(w, w.label ? `${w.label}${WALLET_CHAINS[w.chain].evm && w.chain !== 'eth' ? `（${WALLET_CHAINS[w.chain].label}）` : ''}` : `${WALLET_CHAINS[w.chain].label} ${shortAddr(w.addr)}`);
-  for(const k of exchKeys) add(k, k.label || EXCH_LABEL[k.ex]);
+  for(const k of exchSources()) add(k, k.label || EXCH_LABEL[k.ex]);
   return out;
 }
 function acctRows(p, m){
@@ -317,6 +464,7 @@ function acctRows(p, m){
 const sameQty = (a, b) => Math.abs(a - b) <= Math.max(Math.abs(a), Math.abs(b)) * 1e-8 + 1e-12;
 // 把查到的數量套用到沒有交易紀錄的幣（有交易紀錄的請用對帳）；pfId/coin 為 null 時套用全部
 function applyAccountBalances(pfId, coin, auto = false){
+  if(!auto && !coin) takeSnapshot('套用帳戶餘額前');
   const tot = accountTotals();
   let n = 0, added = false;
   for(const p of portfolios){
@@ -346,6 +494,7 @@ function renderAccounts(){
   });
   $('acct-auto').checked = acctAuto;
   if(document.activeElement !== $('exch-proxy')) $('exch-proxy').value = exchProxy;
+  if(document.activeElement !== $('sol-rpc')) $('sol-rpc').value = solRpc;
   const balTxt = (src, one) => {
     const b = acctBal[src.id];
     if(!b) return '<span class="muted">還沒查詢</span>';
@@ -356,6 +505,7 @@ function renderAccounts(){
       else parts.push(`${Object.keys(b.ids).length} 種幣${b.unk && Object.keys(b.unk).length ? `，${Object.keys(b.unk).length} 種無法對應（${esc(Object.keys(b.unk).slice(0, 6).join('、'))}）` : ''}`);
       parts.push(`<span class="muted">${fmtTime(b.ts)}</span>`);
     }
+    if(b.warn) parts.push(`<span class="warn">⚠ ${esc(b.warn)}</span>`);
     if(b.err && (!b.ts || b.errTs > b.ts)) parts.push(`<span class="warn">⚠ ${esc(b.err)}</span>`);
     return parts.join(' ');
   };
@@ -364,9 +514,10 @@ function renderAccounts(){
       <div><b>${esc(w.label || WALLET_CHAINS[w.chain].label)}</b> <span class="muted">${w.label ? esc(WALLET_CHAINS[w.chain].label) + ' ' : ''}→ ${pfName(w)}</span><br>
         <code>${esc(w.addr)}</code><br>${balTxt(w, WALLET_CHAINS[w.chain].coin)}
         ${(w.tokens || []).length ? `<br><span class="muted" style="font-size:13px;">自訂代幣：${w.tokens.map((t, i)=>`${esc(t.sym || coinSymbol(t.coin))} <a href="#" data-acct-untoken="${i}" title="不再追蹤">✕</a>`).join('、')}</span>` : ''}</div>
-      <div class="actions">${WALLET_CHAINS[w.chain].evm ? '<button class="btn soft" data-acct-token="1">新增代幣</button>' : ''}<button class="btn danger" data-acct-del="wallet">刪除</button></div></div>`).join('');
-  $('exch-list').innerHTML = exchKeys.map(k=>`<div class="acct-item" data-id="${esc(k.id)}">
-      <div><b>${EXCH_LABEL[k.ex]}</b> <span class="muted">API Key ${esc(k.key.slice(0, 4))}…${esc(k.key.slice(-4))} → ${pfName(k)}</span><br>${balTxt(k)}</div>
+      <div class="actions">${WALLET_CHAINS[w.chain].evm || WALLET_CHAINS[w.chain].spl ? '<button class="btn soft" data-acct-token="1">新增代幣</button>' : ''}<button class="btn danger" data-acct-del="wallet">刪除</button></div></div>`).join('');
+  renderExchLock();
+  $('exch-list').innerHTML = exchSources().map(k=>`<div class="acct-item" data-id="${esc(k.id)}">
+      <div><b>${EXCH_LABEL[k.ex]}</b>${exchLocked ? ' 🔒' : ''} <span class="muted">API Key ${esc(k.hint || `${k.key.slice(0, 4)}…${k.key.slice(-4)}`)} → ${pfName(k)}</span><br>${balTxt(k)}</div>
       <div class="actions"><button class="btn danger" data-acct-del="exch">刪除</button></div></div>`).join('');
   const tot = accountTotals(), boxes = [];
   for(const p of portfolios){
@@ -393,6 +544,7 @@ function renderAccounts(){
 }
 function addWallet(){
   const chain = $('wallet-chain').value, addr = $('wallet-addr').value.trim();
+  if(chain === 'btc' && /^[yz]pub/.test(addr)){ alert('目前只支援 xpub（傳統 1 開頭地址的帳戶）。zpub／ypub（bc1、3 開頭地址）請改成逐一輸入地址。'); return; }
   if(!walletAddrOk(chain, addr)){ alert(`這不像是 ${WALLET_CHAINS[chain] ? WALLET_CHAINS[chain].label : 'EVM'} 的地址，請再檢查一次。`); return; }
   // 「所有 EVM 鏈」：同一個地址在每條 EVM 鏈各加一筆
   const chains = (chain === 'evm' ? EVM_CHAINS : [chain]).filter(c=>!wallets.some(w=>w.chain === c && w.addr.toLowerCase() === addr.toLowerCase()));
@@ -405,9 +557,10 @@ function addWallet(){
 }
 function addExchKey(){
   const ex = $('exch-ex').value, key = $('exch-key').value.trim(), secret = $('exch-secret').value.trim(), pass = $('exch-pass').value;
+  if(exchLocked){ alert('交易所金鑰已鎖定，請先輸入密碼解鎖再新增。'); return; }
   if(!key || !secret){ alert('請填 API Key 和 Secret Key。'); return; }
   if(ex === 'okx' && !pass){ alert('OKX 的 API 需要 Passphrase（建立 API Key 時自己設定的密碼）。'); return; }
-  if(!confirm('請確認這把 API Key 只有「讀取」權限，沒有開交易或提幣。\n金鑰會存在這台裝置的瀏覽器（不會備份或同步）。要新增嗎？')) return;
+  if(!confirm(`請確認這把 API Key 只有「讀取」權限，沒有開交易或提幣。\n金鑰會${exchPassMem ? '加密' : '（未加密）'}存在這台裝置的瀏覽器（不會備份或同步）。要新增嗎？`)) return;
   exchKeys.push({id: newPfId(), ex, key, secret, pass: ex === 'okx' ? pass : '', pfId: $('exch-pf').value});
   saveExchKeys();
   $('exch-key').value = ''; $('exch-secret').value = ''; $('exch-pass').value = '';
@@ -440,7 +593,10 @@ function onAccountsClick(e){
     const id = del.closest('[data-id]').dataset.id;
     if(!confirm('確定刪除？（投資組合的數量不會改變）')) return;
     if(del.dataset.acctDel === 'wallet'){ wallets = wallets.filter(w=>w.id !== id); saveWallets(); }
-    else { exchKeys = exchKeys.filter(k=>k.id !== id); saveExchKeys(); }
+    else {
+      if(exchLocked){ alert('交易所金鑰已鎖定，請先輸入密碼解鎖再刪除。'); return; }
+      exchKeys = exchKeys.filter(k=>k.id !== id); saveExchKeys();
+    }
     delete acctBal[id];
     try{ saveJSON('acct_balances', acctBal); }catch(err){}
     renderAccounts();

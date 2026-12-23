@@ -51,7 +51,7 @@ const ctx = {
   ChartDataLabels: stub(),
   fetch: () => Promise.reject(new Error('測試中不連網')),
   setTimeout: () => 0, clearTimeout(){}, setInterval: () => 0, clearInterval(){},
-  addEventListener(){}, innerWidth: 1200,
+  addEventListener(){}, innerWidth: 1200, getComputedStyle: () => stub(),
   Blob: function(){}, URL: {createObjectURL: () => '', revokeObjectURL(){}},
   TextDecoder, TextEncoder, crypto: globalThis.crypto, btoa, atob,
   Intl, Date, Math, JSON

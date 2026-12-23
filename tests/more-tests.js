@@ -346,7 +346,7 @@ module.exports = ({test, section, run, eq, near, ok, setPortfolio})=>{
   test('自訂欄位 CSV：交易對、固定類型、以幣計手續費、Unix 時間、台幣', ()=>{
     const r = run(`(()=>{
       const h = ['ts', 'pair', 'amount', 'price', 'fee'];
-      const res = parseGenericCsv(h, [['1704067200', 'ETH/USDT', '2', '2000', '0.01']], {date:'ts', pair:'pair', qty:'amount', price:'price', fee:'fee', sideFixed:'buy', feeIn:'base', cur:'TWD'});
+      const res = parseGenericCsv(h, [['1704067200', 'ETH/TWD', '2', '2000', '0.01']], {date:'ts', pair:'pair', qty:'amount', price:'price', fee:'fee', sideFixed:'buy', feeIn:'base', cur:'TWD'});
       return res.recs[0];
     })()`);
     eq([r.sym, r.side, r.priceUsd, r.feeUsd, r.twd, r.date.length], ['ETH', 'buy', 2000, 20, true, 10]);
@@ -367,7 +367,7 @@ module.exports = ({test, section, run, eq, near, ok, setPortfolio})=>{
               tron0: parseTronAccount({data:[]}, WALLET_CHAINS.tron.tokens), evmOk: walletAddrOk('evm', addr), trOk: walletAddrOk('tron', 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t'),
               tok: normalizeToken({addr, coin:'chainlink', dec:'18'}), tokBad: normalizeToken({addr:'0x1', coin:'x', dec:18}), u6: hexToUnits('0xf4240', 6)};
     })()`);
-    eq(r.data, '0x70a08231000000000000000000000000de0b295669a9fd93d5f28d9ec85e40f4cb697bae'); eq(r.n, 3);
+    eq(r.data, '0x70a08231000000000000000000000000de0b295669a9fd93d5f28d9ec85e40f4cb697bae'); eq(r.n, 8);
     eq(r.out, {binancecoin: 1, tether: 5}); eq(r.bad, null);
     eq(r.tron, {tron: 2.5, tether: 12.345678}); eq(r.tron0, {tron: 0});
     ok(r.evmOk && r.trOk); eq(r.tok, {addr: '0xde0B295669a9FD93d5F28D9Ec85E40f4cb697BAe', coin: 'chainlink', dec: 18, sym: ''}); eq(r.tokBad, null); eq(r.u6, 1);
@@ -468,5 +468,132 @@ module.exports = ({test, section, run, eq, near, ok, setPortfolio})=>{
       eq((await w.runCheck(env, T0 + 600e3)).error, 'CoinGecko HTTP 429');
       eq(JSON.parse(kv.get('state')).lastError, 'CoinGecko HTTP 429');
     }finally{ globalThis.fetch = realFetch; }
+  });
+  section('還原點、金鑰加密與其他（第三輪）');
+  test('還原點：建立、去重、上限 10 份、還原', ()=>{
+    setPortfolio({id: 'p1', name: 'A', cryptos: ['bitcoin'], holding: {bitcoin: 1}, cost: {}, target: {}, txs: []});
+    run(`saveJSON('pf_snapshots', [])`);
+    ok(run(`takeSnapshot('一')`)); ok(!run(`takeSnapshot('二')`), '沒變不重複');
+    ok(run(`takeSnapshot('手動', true)`), '手動一定建立');
+    run(`portfolios[0].holding.bitcoin = 5; savePortfolios()`);
+    for(let i = 0; i < 12; i++) run(`takeSnapshot('x${i}', true)`);
+    eq(run(`loadJSON('pf_snapshots').length`), 10);
+    run(`(()=>{ const l = loadJSON('pf_snapshots'); l[9].data.portfolios[0].holding.bitcoin = 1; saveJSON('pf_snapshots', l); applyBackupData(l[9].data, {snapReason: '還原前'}); })()`);
+    eq(run(`portfolios[0].holding.bitcoin`), 1);
+    eq(run(`loadJSON('pf_snapshots')[0].data.portfolios[0].holding.bitcoin`), 5, '還原前的資料保存下來');
+    ok(!('asset_history' in run(`snapshotData()`)), '不含歷史走勢');
+  });
+  test('交易所金鑰加密保存、鎖定與解密', async ()=>{
+    run(`exchKeys = [{id: 'k1', ex: 'okx', key: 'ABCDEFGH1234', secret: 'SECRET-XYZ', pass: 'P', pfId: 'p1'}]; exchPassMem = 'password1'`);
+    await run(`saveExchKeys()`);
+    const raw = run(`localStorage.getItem('exch_keys_enc')`);
+    ok(raw && !raw.includes('SECRET-XYZ') && !raw.includes('ABCDEFGH1234'), '金鑰不能是明文');
+    eq(run(`localStorage.getItem('exch_keys')`), null);
+    eq(run(`JSON.parse(localStorage.getItem('exch_keys_enc')).meta`), [{id: 'k1', ex: 'okx', pfId: 'p1', hint: 'ABCD…1234'}]);
+    run(`lockExchKeys()`);
+    eq(run(`[exchKeys.length, exchLocked, exchSources().length]`), [0, true, 1]);
+    const dec = await run(`decryptJson(exchEnc, 'password1')`);
+    eq(dec[0].secret, 'SECRET-XYZ');
+    let msg = ''; try{ await run(`decryptJson(exchEnc, 'wrong')`); }catch(e){ msg = e.message; }
+    eq(msg, '密碼不正確');
+    run(`exchKeys = []; exchLocked = false; exchPassMem = ''; exchEnc = null; removeJSON('exch_keys_enc')`);
+  });
+  test('損益與占比提醒（網頁與 Worker）', async ()=>{
+    setPortfolio({id: 'p1', name: 'A', cryptos: ['bitcoin', 'ethereum'], holding: {bitcoin: 1, ethereum: 10}, cost: {bitcoin: 1000, ethereum: 100}, target: {}, txs: []});
+    run(`lastPrices = {bitcoin: {usd: 50, twd: 1500, ts: Date.now()}, ethereum: {usd: 5, twd: 150, ts: Date.now()}}`);
+    // 市值 1500 + 1500 = 3000、成本 2000 → +50%；BTC 占 50%
+    run(`priceAlerts = [{id: 'p', kind: 'pnl', coin: null, op: 'above', cur: '%', value: 40, active: true},
+                        {id: 'l', kind: 'pnl', coin: null, op: 'below', cur: '%', value: -10, active: true},
+                        {id: 's', kind: 'share', coin: 'bitcoin', op: 'above', cur: '%', value: 60, active: true}]`);
+    run(`checkAlerts(lastPrices, true)`);
+    eq(run(`priceAlerts.map(a=>a.active)`), [false, true, true]);
+    near(run(`priceAlerts[0].hitValue`), 50, 1e-9);
+    eq(run(`alertDesc(priceAlerts[2])`).includes('占總資產 ≥ 60%'), true);
+    run(`portfolios[0].cost = {bitcoin: 1000}; applyTxs(portfolios[0]); priceAlerts[1].value = 100; priceAlerts[1].op = 'below'`);
+    run(`checkAlerts(lastPrices, true)`);
+    ok(run(`priceAlerts[1].active`), '成本不完整時不檢查損益');
+    const w = await import(require('url').pathToFileURL(require('path').join(__dirname, '..', 'worker', 'crypto-pie-worker.mjs')).href);
+    const r = w.evaluate({holdings: {bitcoin: 1, ethereum: 10}, cost: {total: 2000, complete: true}, tz: 480,
+      alerts: [{id: 'p', kind: 'pnl', op: 'above', value: 40, desc: 'x'}, {id: 's', kind: 'share', coin: 'ethereum', op: 'above', value: 49, desc: 'y'}]},
+      {bitcoin: {usd: 50, twd: 1500}, ethereum: {usd: 5, twd: 150}}, {}, Date.now());
+    eq(Object.keys(r.state.fired).sort(), ['p', 's']); ok(/損益提醒/.test(r.messages[0]) && /\+50\.00%/.test(r.messages[0]));
+    eq(w.sanitizeConfig({alerts: [{id: 'a', kind: 'pnl', value: -20}]}).alerts[0].value, -20);
+    run(`priceAlerts = []; lastPrices = {}`);
+  });
+  test('交易所預設欄位：Bybit（手續費幣種、UTC）與 MAX（台幣交易對）', ()=>{
+    const r = run(`(()=>{
+      const h = ['Spot Pairs', 'Order Type', 'Direction', 'Filled Value', 'Filled Price', 'Filled Quantity', 'Fees', 'Fee Currency', 'Transaction ID', 'Order No.', 'Timestamp (UTC)'];
+      const rows = [['BTCUSDT', 'Market', 'BUY', '600', '60000', '0.01', '0.00001', 'BTC', 't1', 'o1', '2024-05-01 00:00:00'],
+                    ['ETHUSDT', 'Limit', 'SELL', '300', '3000', '0.1', '0.3', 'USDT', 't2', 'o2', '2024-05-02 00:00:00'],
+                    ['ETHBTC', 'Limit', 'SELL', '0.005', '0.05', '0.1', '0', 'BTC', 't3', 'o3', '2024-05-03 00:00:00'],
+                    ['SOLUSDT', 'Limit', 'BUY', '100', '100', '1', '0.01', 'BNB', 't4', 'o4', '2024-05-04 00:00:00']];
+      const m = guessGenericMap(h, rows), res = parseGenericCsv(h, rows, m);
+      const mh = ['成交時間', '市場', '方向', '價格', '數量', '總額', '手續費', '手續費幣種'];
+      const mr = [['2024/06/01 10:00:00', 'btctwd', 'buy', '2000000', '0.01', '20000', '20', 'twd']];
+      const mm = guessGenericMap(mh, mr), mres = parseGenericCsv(mh, mr, mm);
+      return {preset: m.preset, utc: m.utc, recs: res.recs.map(x=>[x.sym, x.side, x.priceUsd, +x.feeUsd.toFixed(6)]), sk: [res.sk.quote, res.sk.feeOther],
+              mpreset: mm.preset, mcur: mm.cur, mrec: [mres.recs[0].sym, mres.recs[0].priceUsd, mres.recs[0].feeUsd, mres.recs[0].twd]};
+    })()`);
+    eq([r.preset, r.utc], ['Bybit 現貨成交紀錄', true]);
+    eq(r.recs, [['BTC', 'buy', 60000, 0.6], ['ETH', 'sell', 3000, 0.3], ['SOL', 'buy', 100, 0]]);
+    eq(r.sk, [1, 1], '非美元交易對略過、BNB 手續費不計');
+    eq([r.mpreset, r.mcur], ['MAX 成交紀錄', 'TWD']);
+    eq(r.mrec, ['BTC', 2000000, 20, true]);
+  });
+  test('錢包擴充：xpub、SPL 代幣解析、內建代幣', ()=>{
+    const r = run(`(()=>({
+      x: walletAddrOk('btc', 'xpub6CUGRUonZSQ4TWtTMmzXdrXDtypWKiKrhko4egpiMZbpiaQL2jkwSB1icqYh2cfDfVxdx4df189oLKnC5fSwqPfgyP3hooxujYzAu3fDVmz'),
+      z: walletAddrOk('btc', 'zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs'),
+      bc: parseBcInfoMulti({wallet: {final_balance: 12835640}}), bcBad: parseBcInfoMulti({}),
+      spl: parseSplAccounts({result: {value: [{account: {data: {parsed: {info: {tokenAmount: {amount: '1500000', decimals: 6}}}}}}, {account: {data: {parsed: {info: {tokenAmount: {amount: '500000', decimals: 6}}}}}}]}}),
+      splBad: parseSplAccounts({error: {}}),
+      solTok: normalizeToken({addr: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', coin: 'usd-coin', dec: 0}, 'sol'),
+      solTokBad: normalizeToken({addr: '0xde0B295669a9FD93d5F28D9Ec85E40f4cb697BAe', coin: 'x', dec: 0}, 'sol'),
+      dupe: Object.values(WALLET_CHAINS).some(c=>c.tokens && new Set(c.tokens.map(t=>t.addr.toLowerCase())).size !== c.tokens.length),
+      solWallet: normalizeWallet({chain: 'sol', addr: 'vines1vzrYbzLMRdu58ou5XTby4qAqVRLmqo36NKPTg', tokens: [{addr: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', coin: 'usd-coin', dec: 0}]}).tokens.length
+    }))()`);
+    eq([r.x, r.z, r.bc, r.bcBad, r.spl, r.splBad], [true, false, 0.1283564, null, 2, null]);
+    ok(r.solTok && !r.solTokBad); eq(r.dupe, false, '同一條鏈的內建代幣不重複'); eq(r.solWallet, 1);
+  });
+  test('年度報表：投入、賣出、已實現、收益、年末持倉', ()=>{
+    const r = run(`(()=>{
+      const txs = [normalizeTx({date: '2023-05-01', coin: 'bitcoin', type: 'buy', qty: 1, price: 1000, fee: 0}),
+                   normalizeTx({date: '2024-02-01', coin: 'bitcoin', type: 'buy', qty: 1, price: 2000, fee: 10}),
+                   normalizeTx({date: '2024-06-01', coin: 'bitcoin', type: 'sell', qty: 1, price: 3000, fee: 30}),
+                   normalizeTx({date: '2024-07-01', coin: 'ethereum', type: 'reward', qty: 2, fmv: 100}),
+                   normalizeTx({date: '2025-01-05', coin: 'bitcoin', type: 'sell', qty: 1, price: 5000, fee: 0})];
+      const a = annualSummary([{txs}], '2024', 'avg', 'zero');
+      const b = annualSummary([{txs}], '2023', 'fifo', 'zero');
+      const h = [{date: '2023-12-31', value: 1, twd: 100}, {date: '2024-01-01', value: 1, twd: 110}, {date: '2024-12-31', value: 1, twd: 150}];
+      return {a, b: b.total, v: yearValuePoints(h, '2024'), none: yearValuePoints(h, '2022')};
+    })()`);
+    const btc = r.a.coins.find(c=>c.coin === 'bitcoin'), eth = r.a.coins.find(c=>c.coin === 'ethereum');
+    eq([btc.txCount, btc.invested, btc.proceeds, btc.sells, btc.endQty, btc.endCost], [2, 2010, 3000, 1, 1, 1505]);
+    eq(btc.realized, 3000 - 30 - 1505);
+    eq([eth.income, eth.endQty, eth.endCost], [200, 2, 0]);
+    eq([r.a.total.invested, r.a.total.income], [2010, 200]);
+    eq([r.b.invested, r.b.endCost, r.b.realized], [1000, 1000, 0]);
+    eq([r.v.start.date, r.v.end.date, r.v.pts.length], ['2023-12-31', '2024-12-31', 3]); eq(r.none, null);
+  });
+  test('年度報表 HTML', ()=>{
+    setPortfolio({id: 'p1', name: 'A', cryptos: ['bitcoin'], holding: {}, cost: {}, target: {}, txs: [{date: '2024-02-01', coin: 'bitcoin', type: 'buy', qty: 1, price: 2000, fee: 0}]});
+    const html = run(`annualReportHtml('2024')`);
+    ok(html.startsWith('<!DOCTYPE html>') && html.includes('2024 年度加密資產報表') && html.includes('2,000'));
+    ok(run(`reportYears()`).includes('2024'));
+  });
+  test('目標試算：固定報酬與蒙地卡羅', ()=>{
+    const r = run(`(()=>{
+      const a = goalMonths(0, 1000, 0, 12000), b = goalMonths(20000, 0, 0, 10000), c = goalMonths(1000, 0, 0, 2000, 120);
+      const d = goalMonths(1000, 0, 1, 2000); // 年報酬 100%：12 個月翻倍
+      const z = goalMonteCarlo({start: 1000, monthly: 100, r: 0, sigma: 0, target: 2000, months: 24, paths: 50});
+      const m1 = goalMonteCarlo({start: 1e6, monthly: 0, r: 0.1, sigma: 0.6, target: 2e6, months: 120, paths: 2000, seed: 7});
+      const m2 = goalMonteCarlo({start: 1e6, monthly: 0, r: 0.1, sigma: 0.6, target: 2e6, months: 120, paths: 2000, seed: 7});
+      return {a, b, c, d, zHit: z.medianHit, zEnd: z.pctl[24].p50, zSpread: z.pctl[24].p90 - z.pctl[24].p10,
+              med: m1.pctl[120].p50, p10: m1.pctl[120].p10, p90: m1.pctl[120].p90, same: m1.pctl[120].p50 === m2.pctl[120].p50, mono: m1.hit.every((h, i)=>!i || h >= m1.hit[i - 1])};
+    })()`);
+    eq([r.a, r.b, r.c, r.d], [12, 0, null, 12]);
+    eq([r.zHit, r.zEnd, r.zSpread], [10, 3400, 0], '沒有波動時等同固定試算');
+    ok(r.med > 2.2e6 && r.med < 3.0e6, '10 年 10% 中位數約 2.59 倍：' + r.med);
+    ok(r.p10 < r.med && r.med < r.p90 && r.same && r.mono);
   });
 };
