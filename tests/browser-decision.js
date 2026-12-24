@@ -47,7 +47,6 @@ runSuite(async ({ORIGIN, send, ev, navigate, waitFor, check, assert, eqv, sleep}
   await navigate(ORIGIN + '/index.html');
   await ev(FAKE);
   await ev(`renderAll(lastPrices)`);
-  const before = JSON.stringify(await ev(`JSON.parse(JSON.stringify(portfolios))`));
 
   if(part(1)){
   console.log('圓餅圖、目前 vs 目標、再平衡');
@@ -178,6 +177,7 @@ runSuite(async ({ORIGIN, send, ev, navigate, waitFor, check, assert, eqv, sleep}
 
   console.log('同步與提醒狀態中心');
   await check('餘額預覽：查到差異只顯示預覽，確認才寫入，可復原', async ()=>{
+    const before = JSON.stringify(await ev(`JSON.parse(JSON.stringify(portfolios))`)); // 前一部分可能改過數量，當場取
     await ev(`(()=>{ setTab('assets'); fetchWalletBalance = async w=>{ if(w.chain === 'eth') throw new Error('HTTP 503'); return {bitcoin: 0.4, solana: 80}; };
       wallets = [normalizeWallet({id: 'w1', chain: 'btc', addr: 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4', label: '冷錢包', pfId: 'p1'}), normalizeWallet({id: 'w2', chain: 'eth', addr: '0x' + 'ab'.repeat(20), label: '', pfId: 'p1'})]; acctAuto = true; return refreshAccounts(false); })()`);
     eqv(JSON.stringify(await ev(`JSON.parse(JSON.stringify(portfolios))`)), before, '自動查詢不可以改資料');
