@@ -34,7 +34,11 @@ runSuite(async ({ORIGIN, send, ev, navigate, waitFor, check, assert, eqv, sleep,
     };
   })()`;
   await size(1366, 768);
+  let old;
+  // 每一段都從同一份乾淨資料開始，不分段執行時也不會互相影響
+  const start = async () => {
   await navigate(ORIGIN + '/__seed', 'document.readyState === "complete"');
+  await ev(`new Promise(r=>{ const q = indexedDB.deleteDatabase('crypto-pie'); q.onsuccess = q.onerror = q.onblocked = ()=>r(); })`);
   await ev(`(()=>{ const now = Date.now(), S = (k, v)=>localStorage.setItem(k, typeof v === 'string' ? v : JSON.stringify(v));
     localStorage.clear();
     const day = i => { const d = new Date(now - i * 864e5); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
@@ -50,12 +54,14 @@ runSuite(async ({ORIGIN, send, ev, navigate, waitFor, check, assert, eqv, sleep,
     S('dca_plans', [{id: 'd1', pfId: 'p1', coin: 'bitcoin', amount: 3000, day: 28, feePct: 0, tag: '', active: true, lastDone: day(0).slice(0, 7), start: '2024-01-01'}]);
     S('kline_opened', ['bitcoin']);
     S('price_alerts', [{id: 'a1', kind: 'coin', coin: 'bitcoin', op: 'above', cur: 'USD', value: 64000, active: true}]); })()`);
-  const old = await ev(`['portfolios', 'dca_plans', 'price_alerts'].map(k=>localStorage.getItem(k))`);
+  old = await ev(`['portfolios', 'dca_plans', 'price_alerts'].map(k=>localStorage.getItem(k))`);
   await navigate(ORIGIN + '/index.html');
   await ev(FAKE);
   await ev(`renderAll(lastPrices)`);
+  };
 
   if(part(1)){
+  await start();
   console.log('交易紀錄');
   await check('舊資料載入後不變', async ()=>{
     const now = await ev(`[portfolios, dcaPlans, priceAlerts].map(x=>JSON.parse(JSON.stringify(x)))`), was = old.map(x=>JSON.parse(x));
@@ -151,6 +157,7 @@ runSuite(async ({ORIGIN, send, ev, navigate, waitFor, check, assert, eqv, sleep,
   }
 
   if(part(2)){
+  await start();
   console.log('K 線');
   await check('沒進 K 線分頁時不下載；進入後自動展開上次的圖', async ()=>{
     eqv(await ev(`[window.__candles.length, document.querySelectorAll('.own-chart').length]`), [0, 0]);
