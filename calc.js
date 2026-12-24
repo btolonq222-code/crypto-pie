@@ -920,3 +920,79 @@ function dcaTx(plan, price, date){
   const fee = plan.amount * (Number(plan.feePct) || 0) / 100;
   return {date, coin: plan.coin, type: 'buy', qty: +((plan.amount - fee) / price).toPrecision(12), price, fee: +fee.toFixed(2), note: '定期定額', tag: plan.tag || ''};
 }
+
+/* ================= 資料健康度、期初交易、輸入正規化 ================= */
+// 手動輸入的數字去掉浮點尾數（0.1 + 0.2 → 0.3）：數量最多 8 位小數、均價 4 位（小於 1 時 8 位有效數字）、目標 2 位
+// 極小的數量（< 0.000001）改保留 6 位有效數字，避免被捨成 0
+function cleanNum(v, field = 'qty'){
+  v = Number(v);
+  if(!isFinite(v)) return 0;
+  if(field === 'target') return +v.toFixed(2);
+  if(field === 'cost') return Math.abs(v) >= 1 ? +v.toFixed(4) : +v.toPrecision(8);
+  return Math.abs(v) < 1e-6 ? +v.toPrecision(6) : +v.toFixed(8);
+}
+// 大幅修改（要再確認一次）：數量、均價變動超過 50% 或清空；目標 % 變動 20 個百分點以上
+function isBigChange(field, old, v){
+  const a = Number(old) || 0, b = Number(v) || 0;
+  if(!(a > 0) || a === b) return false;
+  if(field === 'target') return Math.abs(a - b) >= 20;
+  return b < a * 0.5 || b > a * 1.5;
+}
+// 資料健康度：pfs = 投資組合陣列，isTx(p, id) = 這個幣有沒有交易紀錄，isOver(p, id) = 有沒有賣超
+// 每個持有中的幣檢查「知道成本」與「有交易紀錄」，每個有持倉的投資組合檢查「目標合計 100%」
+// 回傳 {score: 0～100（沒有持倉時 null）, done, total, items:[{key, pfId, coins?, n?, sum?}]}
+function dataHealth(pfs, isTx, isOver = () => false){
+  let done = 0, total = 0;
+  const items = [];
+  for(const p of pfs){
+    const held = p.cryptos.filter(id=>Number(p.holding[id]) > 0);
+    if(!held.length){ items.push({key: 'empty', pfId: p.id}); continue; }
+    const zeroTxs = p.txs.filter(t=>(t.type === 'buy' || t.type === 'in') && !(t.price > 0));
+    const zero = new Set(zeroTxs.map(t=>t.coin));
+    const noCost = held.filter(id=>!isTx(p, id) && !(Number(p.cost[id]) > 0));
+    const noTx = held.filter(id=>!isTx(p, id));
+    const zeroHeld = held.filter(id=>isTx(p, id) && zero.has(id));
+    const over = p.cryptos.filter(id=>isOver(p, id));
+    const sum = p.cryptos.reduce((s, id)=>s + (Number(p.target[id]) || 0), 0);
+    const targetOk = Math.abs(sum - 100) <= 0.01;
+    total += held.length * 2 + 1;
+    done += held.length * 2 - noCost.length - zeroHeld.length - noTx.length + (targetOk ? 1 : 0);
+    if(noCost.length) items.push({key: 'cost', pfId: p.id, coins: noCost});
+    if(noTx.length) items.push({key: 'tx', pfId: p.id, coins: noTx});
+    if(zeroHeld.length) items.push({key: 'zero', pfId: p.id, coins: zeroHeld, n: zeroTxs.filter(t=>zeroHeld.includes(t.coin)).length});
+    if(over.length) items.push({key: 'over', pfId: p.id, coins: over});
+    if(!targetOk) items.push({key: 'target', pfId: p.id, sum: +sum.toFixed(2)});
+  }
+  return {score: total ? Math.floor(done / total * 100) : null, done, total, items};
+}
+// 由現有持倉建立期初交易：prices = {coinId: 每單位成本（TWD）}，沒有在 prices 裡的幣略過；只處理有數量、還沒有交易紀錄的幣
+function openingTxs(p, prices, date, batch, isTx){
+  const out = [];
+  for(const id of p.cryptos){
+    const qty = Number(p.holding[id]);
+    if(!(qty > 0) || isTx(p, id) || prices[id] === undefined || prices[id] === null) continue;
+    const t = normalizeTx({date, coin: id, type: 'buy', qty, price: prices[id], fee: 0, note: '期初持倉', batch});
+    if(t) out.push(t);
+  }
+  return out;
+}
+// 自動備份今天要不要做：freq = daily／weekly／off，last = 上次的日期
+function autoBackupDue(freq, last, today){
+  if(freq !== 'daily' && freq !== 'weekly') return false;
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(last || '') || last > today) return true;
+  return freq === 'daily' ? last !== today : addDays(last, 7) <= today;
+}
+// 匯率只取樣幾天，中間用線性內插補成每天一個值（逐日抓太多請求，直接沿用又會在換月時跳一階）
+// knots = {日期: 匯率}；最早一點之前、最晚一點之後沿用端點；沒有任何資料時全部用 fallback
+function interpRates(dates, knots, fallback){
+  const ks = Object.keys(knots).filter(d=>knots[d] > 0).sort(), out = {};
+  const day = d => Date.parse(d + 'T00:00:00Z') / 864e5;
+  let k = 0;
+  for(const d of dates.slice().sort()){
+    if(!ks.length){ out[d] = fallback; continue; }
+    while(k < ks.length - 1 && ks[k + 1] <= d) k++;
+    const a = ks[k], b = ks[k + 1];
+    out[d] = d <= a || !b ? knots[a] : knots[a] + (knots[b] - knots[a]) * (day(d) - day(a)) / (day(b) - day(a));
+  }
+  return out;
+}

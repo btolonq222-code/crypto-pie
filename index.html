@@ -21,18 +21,30 @@
   </script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3"></script>
   <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-datalabels@2.2.0"></script>
-  <link rel="stylesheet" href="app.css?v=6">
+  <link rel="stylesheet" href="app.css?v=7">
 </head>
 <body>
   <div class="container">
     <div class="top-bar">
       <h2>加密貨幣資產配置圓餅圖（TWD 計價版）</h2>
       <div class="top-actions">
+        <select id="pf-select" onchange="switchPortfolio(this.value)" aria-label="投資組合" title="投資組合"></select>
         <button id="privacy-toggle" class="btn soft" onclick="togglePrivacy()" aria-pressed="false" title="把金額與數量換成 ****，方便截圖">🙈 隱藏金額</button>
         <button id="theme-toggle" class="btn soft" onclick="toggleTheme()" aria-pressed="false">🌙 深色</button>
+        <button id="settings-toggle" class="btn soft" onclick="toggleSettings()" aria-expanded="false" aria-controls="settings-panel">⚙ 設定／備份</button>
       </div>
     </div>
 
+    <div class="status-strip">
+      <span id="price-status" role="status" aria-live="polite"></span>
+      <span id="autoupdate-status"></span>
+      <span id="fx-status" role="status" aria-live="polite"></span>
+      <button id="sync-chip" class="btn soft" onclick="toggleSettings(true, 'sync')" title="雲端同步狀態" hidden></button>
+      <button id="refresh-btn" class="btn soft" onclick="manualRefresh()">↻ 更新報價</button>
+    </div>
+
+    <section id="settings-panel" class="section-box" aria-label="設定與備份" hidden>
+    <div class="hist-head"><b>設定／備份</b><button class="btn soft" onclick="toggleSettings(false)">關閉</button></div>
     <div class="toolbar">
       <div class="group">
         幣價/K線 API 來源：
@@ -43,12 +55,12 @@
         </select>
       </div>
       <div class="group">
-        投資組合：
-        <select id="pf-select" onchange="switchPortfolio(this.value)" aria-label="投資組合"></select>
+        目前的投資組合：
         <button class="btn soft" onclick="addPortfolio()">新增</button>
         <button class="btn soft" id="pf-rename" onclick="renamePortfolio()">重新命名</button>
         <button class="btn soft" id="pf-delete" onclick="deletePortfolio()">刪除</button>
       </div>
+      <div class="group">自動刷新： <button id="autoupdate-toggle" class="active" onclick="toggleAutoUpdate()">關閉自動刷新</button></div>
     </div>
 
     <div class="toolbar">
@@ -66,15 +78,19 @@
         </select>
         <button class="btn soft" id="sync-toggle" onclick="toggleSyncPanel()">☁ 雲端同步</button>
       </div>
-      <label class="group"><input type="checkbox" id="auto-backup" onchange="setAutoBackup(this.checked)"> 每日自動下載備份</label>
     </div>
-    <div class="backup-tip" id="backup-tip">
-      ※ 每天會自動下載一次備份，檔名格式：crypto_assets_YYYY-MM-DD.json，請定期刪除「下載」資料夾裡的舊備份。
+    <div class="toolbar">
+      <div class="group">自動備份：
+        <select id="backup-freq" onchange="setBackupCfg({freq: this.value})" aria-label="自動備份頻率"><option value="daily">每日</option><option value="weekly">每週</option><option value="off">關閉</option></select>
+        <select id="backup-dest" onchange="setBackupCfg({dest: this.value})" aria-label="自動備份方式"><option value="snap">存成本機還原點</option><option value="file">下載備份檔</option></select>
+      </div>
     </div>
-    <div class="muted" id="storage-info" style="font-size:12px;margin:-6px 0 10px;"></div>
+    <div class="backup-tip" id="backup-tip"></div>
+    <div class="sync-overview"></div>
+    <div class="muted" id="storage-info" style="font-size:12px;margin:6px 0 10px;"></div>
     <details class="section-box" id="snap-wrap" style="margin-bottom:10px;">
       <summary>本機還原點 <span id="snap-count" class="muted"></span></summary>
-      <div class="muted" style="font-size:13px;">匯入、雲端同步覆蓋、刪除投資組合或幣種等大幅修改之前，會自動在這台裝置保存一份資料（最近 10 份，不含歷史走勢），改壞了可以還原。</div>
+      <div class="muted" style="font-size:13px;">匯入、雲端同步覆蓋、刪除投資組合或幣種等大幅修改之前，會自動在這台裝置保存一份資料（最近 10 份，另外保留 7 份定期自動備份；不含歷史走勢），改壞了可以還原。</div>
       <div id="snap-list"></div>
       <button class="btn soft" onclick="takeSnapshot('手動建立', true)">立即建立還原點</button>
     </details>
@@ -84,7 +100,7 @@
       <div class="muted" style="font-size:13px;">把資料存到你自己 GitHub 帳號的私人 Gist，電腦和手機填同一組設定就能同步。需要一個只有 gist 權限的 token（<a href="https://github.com/settings/tokens/new?scopes=gist&amp;description=crypto-pie" target="_blank" rel="noopener">建立 token</a>）。私人 Gist 只要知道網址就能看到，<b>建議設定加密密碼</b>，雲端只會存加密後的內容。token 和密碼只存在這台裝置的瀏覽器裡。</div>
       <div class="alert-form" style="margin-top:6px;">
         <input type="password" id="sync-token" placeholder="GitHub token" aria-label="GitHub token" autocomplete="off">
-        <input type="text" id="sync-gist" placeholder="Gist ID（第一次上傳會自動建立）" aria-label="Gist ID" spellcheck="false" autocomplete="off">
+        <input type="password" id="sync-gist" placeholder="Gist ID（第一次上傳會自動建立）" aria-label="Gist ID" spellcheck="false" autocomplete="off">
         <input type="password" id="sync-pass" placeholder="加密密碼（建議）" aria-label="加密密碼" autocomplete="new-password">
         <label><input type="checkbox" id="sync-auto"> 自動同步</label>
         <button class="btn" onclick="saveSyncCfg()">儲存設定</button>
@@ -93,14 +109,7 @@
       </div>
       <div id="sync-status" class="muted" style="font-size:13px;" role="status" aria-live="polite"></div>
     </div>
-
-    <div id="autoupdate-hint">
-      <span id="autoupdate-status"></span>
-      <button id="autoupdate-toggle" class="active" onclick="toggleAutoUpdate()">關閉自動刷新</button>
-    </div>
-    <button id="refresh-btn" onclick="manualRefresh()">查詢最新報價</button>
-    <div id="price-status" role="status" aria-live="polite"></div>
-    <div id="fx-status" role="status" aria-live="polite"></div>
+    </section>
 
     <nav class="tabs" id="main-tabs" role="tablist" aria-label="功能分頁">
       <button data-tab="assets" role="tab" id="tab-assets">資產</button>
@@ -114,12 +123,28 @@
     </nav>
 
     <div class="tab-pane" data-tab="assets" role="tabpanel" id="pane-assets" aria-labelledby="tab-assets" tabindex="-1">
+    <div class="kpi-grid" id="kpi-grid"></div>
+    <div class="overview">
+      <div class="pie-box">
+        <canvas id="pieChart" role="img" aria-label="資產配置圓餅圖"></canvas>
+      </div>
+      <div class="section-box" id="health-card"></div>
+    </div>
+    <div class="section-box" id="opening-panel" hidden></div>
+
+    <div class="table-tools">
+      <h4>持倉明細</h4>
+      <span id="table-mode" class="muted" role="status" aria-live="polite"></span>
+      <button class="btn soft" id="undo-btn" onclick="undoLast()" hidden>↶ 復原</button>
+      <button class="btn soft" id="table-edit" onclick="setTableEdit(!tableEdit)" aria-pressed="false">✏️ 編輯持倉</button>
+    </div>
     <div class="input-group">
       <input list="coinlist" type="text" id="newCoin" autocomplete="off" aria-label="新增幣種" placeholder="輸入/搜尋幣種名稱、代號或ID（如 bitcoin、BTC、以太）">
       <datalist id="coinlist"></datalist>
       <button class="btn" id="add-coin-btn" onclick="addCoin()">新增</button>
     </div>
     <div id="coin-picker" hidden></div>
+    <div class="muted" style="font-size:13px;">同代號有多個幣種時會列出讓你選擇；也可以填 CoinGecko ID（<a href="https://www.coingecko.com/zh-tw" target="_blank" rel="noopener">查詢</a>）。</div>
 
     <div class="sort-bar"><label for="sort-select">排序：</label><select id="sort-select"></select></div>
     <div class="table-wrap">
@@ -130,18 +155,6 @@
     </div>
 
     <div class="summary" id="summary"></div>
-
-    <div class="pie-wrap">
-      <div class="pie-box">
-        <canvas id="pieChart" role="img" aria-label="資產配置圓餅圖"></canvas>
-      </div>
-      <div style="flex:1;">
-        <div class="footnote">
-          幣種請填入 CoinGecko 的 <b>ID</b>、名稱或代號；同代號有多個幣種時會列出讓你選擇。<br>
-          <a href="https://www.coingecko.com/zh-tw" target="_blank" rel="noopener">查詢更多幣種ID</a>
-        </div>
-      </div>
-    </div>
 
     <div class="section" id="rebalance-wrap" hidden>
       <h4>目標配置與再平衡建議</h4>
@@ -191,6 +204,8 @@
           <button class="btn soft" onclick="$('tx-import-file').click()">匯入交易所紀錄</button>
           <input type="file" id="tx-import-file" accept=".csv,.zip" multiple hidden>
           <button class="btn soft" id="tx-import-undo" onclick="undoLastImport()" hidden></button>
+          <button class="btn soft" id="tx-opening" onclick="openOpening()" hidden>由現有持倉建立期初交易</button>
+          <button class="btn soft" id="tx-opening-undo" onclick="undoOpening()" hidden></button>
           <button class="btn soft" id="tx-value-ins" onclick="valueZeroCostIns()" hidden title="用轉入當天的市價當成本"></button>
           <button class="btn soft" id="tx-value-rewards" onclick="valueRewards()" hidden title="記下收益取得當天的市價（報稅輔助的收益所得、收益成本選「市價」時使用）"></button>
           <span class="muted" style="font-size:13px;">支援 OKX 的「委託紀錄 Order History」、「交易帳單 Trading History」（zip / CSV）、MAX 提領紀錄，以及 Binance 的「成交紀錄 Trade History」、「帳戶明細 Transaction History」（含理財利息、質押收益），可一次選多個檔案。</span>
@@ -252,7 +267,7 @@
             <button data-range="7">7 天</button><button data-range="30">30 天</button><button data-range="90">90 天</button><button data-range="180">180 天</button><button data-range="365">1 年</button><button data-range="0">全部</button>
           </div>
           <div class="seg" id="hist-cur" role="group" aria-label="幣別">
-            <button data-cur="USD">USD</button><button data-cur="TWD">TWD</button>
+            <button data-cur="TWD">TWD</button><button data-cur="USD">USD</button>
           </div>
         </div>
       </div>
@@ -274,9 +289,10 @@
     <div class="section">
       <h4>風險指標</h4>
       <div class="section-box">
-        <div class="muted" style="font-size:13px;">用每日報酬計算年化報酬、波動度、Sharpe ratio、Sortino ratio、最大回撤與相對 BTC 的 beta，並列出各幣之間的相關係數。整體投資組合用「資產總值歷史走勢」（扣除資金進出）計算；各幣種用 Binance／OKX／CoinGecko 的日收盤價（USD）。</div>
+        <div class="muted" style="font-size:13px;">用每日報酬計算年化報酬、波動度、Sharpe ratio、Sortino ratio、最大回撤與相對 BTC 的 beta，並列出各幣之間的相關係數。整體投資組合用「資產總值歷史走勢」（扣除資金進出）計算；各幣種用 Binance／OKX／CoinGecko 的日收盤價；選 TWD 時依歷史匯率換算，會包含匯率變動。</div>
         <div class="alert-form" style="margin-top:6px;">
           <label>期間 <select id="risk-days"><option value="90">近 90 天</option><option value="180">近 180 天</option><option value="365" selected>近 1 年</option><option value="730">近 2 年</option></select></label>
+          <label>幣別 <select id="risk-cur" onchange="setAnalysisCur(this.value, true)"><option value="TWD">TWD</option><option value="USD">USD</option></select></label>
           <label>無風險利率 <input type="number" id="risk-rf" min="0" max="20" step="any" value="1.5" style="width:70px;"> %</label>
           <button class="btn" id="risk-btn" onclick="runRisk()">計算</button>
         </div>
@@ -286,10 +302,11 @@
     <div class="section">
       <h4>再平衡回測</h4>
       <div class="section-box">
-        <div class="muted" style="font-size:13px;">用歷史價格模擬：期初照配置比例買入後，「一直不動」和「定期／偏離時再平衡回到配置」各會變成多少。配置比例來自目前檢視的投資組合（有填滿 100% 的目標 % 時用目標，否則用目前占比）。以 USD 計算，不含稅與滑價。</div>
+        <div class="muted" style="font-size:13px;">用歷史價格模擬：期初照配置比例買入後，「一直不動」和「定期／偏離時再平衡回到配置」各會變成多少。配置比例來自目前檢視的投資組合（有填滿 100% 的目標 % 時用目標，否則用目前占比）。選 TWD 時依歷史匯率換算；不含稅與滑價。</div>
         <div class="alert-form" style="margin-top:6px;">
           <label>配置 <select id="bt-weights"><option value="target">目標 %</option><option value="current">目前占比</option></select></label>
           <label>期間 <select id="bt-days"><option value="180">近 180 天</option><option value="365" selected>近 1 年</option><option value="730">近 2 年</option><option value="1095">近 3 年</option></select></label>
+          <label>幣別 <select id="bt-cur" onchange="setAnalysisCur(this.value, true)"><option value="TWD">TWD</option><option value="USD">USD</option></select></label>
           <label>偏離門檻 <input type="number" id="bt-th" min="1" max="50" step="any" value="5" style="width:60px;"> %</label>
           <label>手續費 <input type="number" id="bt-fee" min="0" max="5" step="any" value="0.1" style="width:60px;"> %</label>
           <button class="btn" id="bt-btn" onclick="runBacktest()">開始回測</button>
@@ -319,6 +336,10 @@
 
     <div class="tab-pane" data-tab="accounts" role="tabpanel" id="pane-accounts" aria-labelledby="tab-accounts" tabindex="-1">
     <div class="section">
+      <div class="hist-head"><h4>同步與備份狀態</h4><button class="btn soft" onclick="toggleSettings(true, 'sync')">雲端同步設定</button></div>
+      <div class="section-box sync-overview"></div>
+    </div>
+    <div class="section">
       <h4>鏈上錢包地址</h4>
       <div class="section-box">
         <div class="muted" style="font-size:13px;">輸入公開地址（不需要私鑰），用公開 API 查詢餘額：BTC 用 mempool.space，EVM 鏈與 Solana 用 PublicNode，TRON 用 TronGrid。EVM 鏈、Solana 與 TRON 會一併查 USDT、USDC 和常見代幣（WBTC、WETH、LINK、ARB、JUP…）；其他代幣可以在地址旁按「新增代幣」。BTC 也可以輸入 xpub（只支援傳統 1 開頭地址的帳戶，會送到 blockchain.info 查詢，xpub 會透露整個帳戶的所有地址）。地址會送到這些服務查詢。</div>
@@ -331,7 +352,7 @@
           <label>歸入 <select id="wallet-pf" class="acct-pf"></select></label>
           <button class="btn" onclick="addWallet()">新增地址</button>
         </div>
-        <div class="alert-form"><label>Solana RPC（查 SPL 代幣用，可空白） <input type="text" id="sol-rpc" placeholder="例如 https://mainnet.helius-rpc.com/?api-key=…" spellcheck="false" autocomplete="off" style="width:320px;"></label>
+        <div class="alert-form"><label>Solana RPC（查 SPL 代幣用，可空白） <input type="password" id="sol-rpc" placeholder="例如 https://mainnet.helius-rpc.com/?api-key=…" spellcheck="false" autocomplete="off" style="width:320px;"></label>
           <button class="btn soft" onclick="saveSolRpc()">儲存</button>
           <span class="muted" style="font-size:13px;">Solana 官方節點不接受網頁直接查代幣：可以填自己申請的免費 RPC（如 Helius），或在下方設定代理伺服器（例如背景提醒的 Worker），會自動透過它查詢。</span></div>
         <div id="wallet-list"></div>
@@ -340,15 +361,21 @@
     <div class="section">
       <h4>交易所 API（唯讀）</h4>
       <div class="section-box">
-        <div class="warn" style="font-size:13px;">⚠ 建立 API Key 時<b>只勾選「讀取」權限</b>，不要開交易或提幣。金鑰只存在這台裝置的瀏覽器（不會備份、也不會雲端同步）；建議設定密碼加密，請勿在公用電腦使用。</div>
+        <div class="warn" style="font-size:13px;">⚠ 建立 API Key 時<b>只勾選「讀取」權限</b>，不要開交易或提幣。金鑰只存在這台裝置的瀏覽器（不會備份、也不會雲端同步），而且<b>一定要設定加密密碼</b>才能新增；請勿在公用電腦使用。</div>
         <div class="muted" style="font-size:13px;">OKX 讀取交易帳戶、資金帳戶與活期簡單賺幣；Binance 讀取現貨、資金帳戶與活期理財。交易所可能會擋下瀏覽器直接呼叫（CORS），這時要填自己架設的代理伺服器網址（說明見 README）。</div>
         <div class="alert-form" style="margin-top:6px;">
           <select id="exch-ex" aria-label="交易所"><option value="okx">OKX</option><option value="binance">Binance</option></select>
-          <input type="text" id="exch-key" placeholder="API Key" spellcheck="false" autocomplete="off" aria-label="API Key">
+          <input type="password" id="exch-key" placeholder="API Key" spellcheck="false" autocomplete="off" aria-label="API Key">
           <input type="password" id="exch-secret" placeholder="Secret Key" autocomplete="off" aria-label="Secret Key">
           <input type="password" id="exch-pass" placeholder="Passphrase（OKX）" autocomplete="off" aria-label="Passphrase（OKX）">
           <label>歸入 <select id="exch-pf" class="acct-pf"></select></label>
           <button class="btn" onclick="addExchKey()">新增</button>
+        </div>
+        <div class="alert-form" id="exch-new-pass-row">
+          <b>加密密碼（必填）：</b>
+          <input type="password" id="exch-new-pass" placeholder="至少 8 字元" autocomplete="new-password" aria-label="加密密碼">
+          <input type="password" id="exch-new-pass2" placeholder="再輸入一次" autocomplete="new-password" aria-label="再輸入一次加密密碼">
+          <span class="muted" style="font-size:13px;">金鑰會用這組密碼加密，之後每次開網頁輸入一次才會查詢交易所。密碼不會保存，請自己記好。</span>
         </div>
         <div class="alert-form"><label>代理伺服器（可空白） <input type="text" id="exch-proxy" placeholder="例如 https://xxx.workers.dev/?url={url}" spellcheck="false" autocomplete="off" style="width:320px;"></label>
           <button class="btn soft" onclick="saveExchProxy()">儲存</button></div>
@@ -377,7 +404,7 @@
           當
           <select id="alert-target" aria-label="提醒對象"></select>
           <select id="alert-op" aria-label="條件"><option value="above">≥</option><option value="below">≤</option></select>
-          <select id="alert-cur" aria-label="單位"><option value="USD">USD</option><option value="TWD">TWD</option><option value="PCT">24h 漲跌 %</option><option value="PNL">未實現損益 %</option><option value="SHARE">占總資產 %</option></select>
+          <select id="alert-cur" aria-label="單位"><option value="TWD">TWD</option><option value="USD">USD</option><option value="PCT">24h 漲跌 %</option><option value="PNL">未實現損益 %</option><option value="SHARE">占總資產 %</option></select>
           <input type="number" id="alert-value" step="any" placeholder="數值" aria-label="提醒數值">
           <button class="btn" onclick="addPriceAlert()">新增提醒</button>
         </div>
@@ -422,9 +449,11 @@
     </div>
 
     <div class="tab-pane" data-tab="kline" role="tabpanel" id="pane-kline" aria-labelledby="tab-kline" tabindex="-1">
+    <div class="muted" style="font-size:13px;">K 線由 TradingView 提供，取自交易所的 USDT 交易對，價格<b>以 USDT 計價</b>（不是台幣），展開後標題會標出交易所與交易對。</div>
     <div id="all-kline-blocks"></div>
     </div>
   </div>
+  <div id="undo-toast" role="status" aria-live="polite" hidden></div>
   <div id="alert-banner" role="region" aria-label="通知" aria-live="polite"></div>
 
   <script>
@@ -544,9 +573,9 @@
     })();
     // 讀完 IndexedDB 再依序載入 calc.js（計算核心）與 app.js（主程式）；
     // 資料已經搬進 IndexedDB 卻打不開時，停下來提示，不要用空資料啟動
-    const APP_VER = '7'; // 改了任何 .js / app.css 時一起調高，避免瀏覽器快取到舊檔
+    const APP_VER = '8'; // 改了任何 .js / app.css 時一起調高，避免瀏覽器快取到舊檔
     // 依序載入：calc.js（計算核心）→ app.js（主程式）→ 各功能檔；全部載入後才啟動 initApp
-    const APP_FILES = ['calc.js', 'app.js', 'import.js', 'tx-tools.js', 'analysis.js'];
+    const APP_FILES = ['calc.js', 'app.js', 'import.js', 'tx-tools.js', 'analysis.js', 'overview.js'];
     // 可選：載入失敗（網路或防毒軟體誤判攔截）時照常啟動，只有帳戶同步不能用
     const OPTIONAL_FILES = ['accounts.js'];
     function showFatal(html){

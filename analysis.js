@@ -4,19 +4,37 @@
 /* ================= 分析：風險指標 ================= */
 const fmtR = v => v === null || v === undefined || !isFinite(v) ? '-' : `<span class="${signCls(v)}">${fmtPct(v * 100)}</span>`;
 const fmtN = (v, d = 2) => v === null || v === undefined || !isFinite(v) ? '-' : v.toFixed(d);
+// 分析的計價幣別（風險指標與回測共用，預設 TWD，記住上次的選擇）
+let analysisCur = localStorage.getItem('analysis_cur') === 'USD' ? 'USD' : 'TWD';
+function setAnalysisCur(c, save = false){
+  analysisCur = c === 'USD' ? 'USD' : 'TWD';
+  if(save) localStorage.setItem('analysis_cur', analysisCur);
+  $('risk-cur').value = analysisCur; $('bt-cur').value = analysisCur;
+}
+// 把 USD 收盤價換成台幣：每 14 天取一次歷史匯率、中間內插。回傳 {px, fx: {日期: 匯率}, note}
+// px 是 getUsdHistory 的快取，不能直接修改，所以複製一份
+async function toTwdPrices(px, dates){
+  const picks = dates.filter((d, i)=>i % 14 === 0 || i === dates.length - 1);
+  const {rates} = await getHistFxRates(picks);
+  const n = Object.keys(rates).length, fx = interpRates(dates, rates, fxState.rate), out = {};
+  for(const id of Object.keys(px)){ out[id] = {}; for(const d of dates) if(px[id][d] > 0) out[id][d] = px[id][d] * fx[d]; }
+  const note = !n ? '抓不到歷史匯率，這次用同一個匯率換算，沒有反映匯率變動。'
+    : dates[0] < FX_HIST_MIN ? `${FX_HIST_MIN} 以前沒有歷史匯率，沿用當天的匯率。` : '';
+  return {px: out, fx, note};
+}
 async function runRisk(){
   const days = Number($('risk-days').value) || 365, rf = (parseFloat($('risk-rf').value) || 0) / 100;
-  const out = $('risk-out'), btn = $('risk-btn');
+  const out = $('risk-out'), btn = $('risk-btn'), cur = analysisCur, twd = cur === 'TWD';
   const today = localDateStr(), from = addDays(today, -days), end = addDays(today, -1);
   btn.disabled = true;
   out.innerHTML = '<div class="muted">計算中…</div>';
   try{
-    // 1) 整體：資產總值歷史（USD），扣除資金進出（時間加權），只用相鄰兩天的報酬
-    const pts = getHistory().filter(h=>h.date >= from).map(h=>({date: h.date, v: Number(h.value), fx: Number(h.twd) > 0 ? Number(h.twd) / Number(h.value) : fxState.rate}));
+    // 1) 整體：資產總值歷史（所選幣別），扣除資金進出（時間加權），只用相鄰兩天的報酬
+    const pts = getHistory().filter(h=>h.date >= from).map(h=>{ const usd = Number(h.value), fx = Number(h.twd) > 0 ? Number(h.twd) / usd : fxState.rate; return {date: h.date, v: twd ? usd * fx : usd, fx}; });
     await ensureBtcHistory();
     let pf = null;
     if(pts.length > 10){
-      const idx = twrIndex(pts, dailyNetInflows(), false).idx;
+      const idx = twrIndex(pts, dailyNetInflows(), twd).idx;
       const rets = [], pairs = [[], []];
       let gaps = 0;
       for(let i = 1; i < pts.length; i++){
@@ -24,7 +42,7 @@ async function runRisk(){
         const r = idx[i] / idx[i - 1] - 1;
         rets.push(r);
         const b0 = btcUsdAt(pts[i - 1].date), b1 = btcUsdAt(pts[i].date);
-        if(b0 && b1){ pairs[0].push(r); pairs[1].push(b1 / b0 - 1); }
+        if(b0 && b1){ pairs[0].push(r); pairs[1].push(b1 * (twd ? pts[i].fx / pts[i - 1].fx : 1) / b0 - 1); }
       }
       const st = riskStats(rets, rf);
       if(st) pf = {st, beta: beta(pairs[0], pairs[1]), dd: maxDrawdown(idx).dd, gaps, from: pts[0].date, to: pts[pts.length - 1].date};
@@ -33,19 +51,21 @@ async function runRisk(){
     const held = allCoinIds().filter(id=>totalQty(id) > 0 && !STABLE_IDS.has(id))
       .map(id=>({id, v: totalQty(id) * priceOf(lastPrices, id).twd})).sort((a, b)=>b.v - a.v).slice(0, 10).map(x=>x.id);
     const ids = [...new Set([...held, 'bitcoin'])];
-    const px = {};
+    let px = {}, fxNote = '';
     for(let k = 0; k < ids.length; k++){
       out.innerHTML = `<div class="muted">下載歷史價格中…（${k + 1}/${ids.length}：${esc(coinSymbol(ids[k]))}）</div>`;
       px[ids[k]] = await getUsdHistory(ids[k], from);
     }
     const dates = [];
     for(let d = from; d <= end; d = addDays(d, 1)) dates.push(d);
+    if(twd){ const r = await toTwdPrices(px, dates); px = r.px; px.__usd = r.fx; fxNote = r.note; } // __usd：美元本身的台幣走勢（穩定幣用）
     const al = alignedReturns(px, dates);
-    // 目前配置（含穩定幣，穩定幣報酬視為 0）固定權重的組合報酬
+    // 目前配置固定權重的組合報酬；穩定幣視為美元（USD 計價時報酬為 0，台幣計價時是匯率變動）
     const totalV = allCoinIds().reduce((t, id)=>t + totalQty(id) * priceOf(lastPrices, id).twd, 0);
     const w = Object.fromEntries(held.map(id=>[id, totalV > 0 ? totalQty(id) * priceOf(lastPrices, id).twd / totalV : 0]));
     const n = al.rets.bitcoin ? al.rets.bitcoin.length : 0;
-    const mix = Array.from({length: n}, (_, i)=>held.reduce((t, id)=>t + w[id] * al.rets[id][i], 0));
+    const wStable = totalV > 0 ? allCoinIds().filter(id=>STABLE_IDS.has(id)).reduce((t, id)=>t + totalQty(id) * priceOf(lastPrices, id).twd, 0) / totalV : 0;
+    const mix = Array.from({length: n}, (_, i)=>held.reduce((t, id)=>t + w[id] * al.rets[id][i], twd ? wStable * al.rets.__usd[i] : 0));
     const series = id => al.dates.map(d=>px[id][d]);
     const coinRow = (label, rets, prices, weight) => {
       const st = riskStats(rets, rf);
@@ -56,7 +76,7 @@ async function runRisk(){
     const parts = [];
     if(pf){
       const s = pf.st;
-      parts.push(`<div class="sub-title">整體投資組合（實際走勢，扣除資金進出）</div><div class="kv-grid">
+      parts.push(`<div class="sub-title">整體投資組合（${cur}，實際走勢，扣除資金進出）</div><div class="kv-grid">
         <div>年化報酬<b class="${signCls(s.annRet)}">${fmtPct(s.annRet * 100)}</b></div>
         <div>年化波動度<b>${(s.vol * 100).toFixed(1)}%</b></div>
         <div>Sharpe ratio<b>${fmtN(s.sharpe)}</b></div><div>Sortino ratio<b>${fmtN(s.sortino)}</b></div>
@@ -65,7 +85,7 @@ async function runRisk(){
         <div class="muted" style="font-size:13px;">${pf.from} ～ ${pf.to}，${s.n} 個每日報酬${pf.gaps ? `（有 ${pf.gaps} 段日子沒有紀錄，跳過；可以在「走勢」分頁從交易紀錄回推補齊）` : ''}。</div>`);
     }else parts.push('<div class="muted">資產總值歷史紀錄太少（需要 10 天以上），整體指標先略過；可以在「走勢」分頁從交易紀錄回推。</div>');
     if(n >= 10 && held.length){
-      parts.push(`<div class="sub-title">各幣種（${al.dates[0]} ～ ${al.dates[al.dates.length - 1]}，${n} 天，USD）</div>
+      parts.push(`<div class="sub-title">各幣種（${al.dates[0]} ～ ${al.dates[al.dates.length - 1]}，${n} 天，${cur}）</div>
         <div class="table-wrap"><table><thead><tr><th>幣種</th><th>年化報酬</th><th>年化波動度</th><th>Sharpe</th><th>Sortino</th><th>最大回撤</th><th>Beta（BTC）</th><th>目前權重</th></tr></thead><tbody>
         ${coinRow('<b>目前配置（固定權重）</b>', mix, null, held.reduce((t, id)=>t + w[id], 0))}
         ${held.map(id=>coinRow(esc(coinSymbol(id)), al.rets[id], series(id), w[id])).join('')}
@@ -82,7 +102,7 @@ async function runRisk(){
       }
     }else if(held.length) parts.push('<div class="warn">抓不到足夠的歷史價格（可能被 API 限流），請稍後再試。</div>');
     else parts.push('<div class="muted">目前沒有持有非穩定幣的幣種。</div>');
-    parts.push(`<div class="muted" style="font-size:13px;margin-top:6px;">年化報酬以複利換算；波動度 = 每日報酬標準差 × √365；Sharpe =（平均每日報酬 × 365 − 無風險利率）÷ 年化波動度；Sortino 只算下跌的波動。過去的表現不代表未來。</div>`);
+    parts.push(`<div class="muted" style="font-size:13px;margin-top:6px;">年化報酬以複利換算；波動度 = 每日報酬標準差 × √365；Sharpe =（平均每日報酬 × 365 − 無風險利率）÷ 年化波動度；Sortino 只算下跌的波動。過去的表現不代表未來。${fxNote ? '<br>' + fxNote : ''}</div>`);
     out.innerHTML = parts.join('');
   }catch(e){
     console.warn('風險指標計算失敗', e);
@@ -110,13 +130,15 @@ async function runBacktest(){
   const days = Number($('bt-days').value) || 365, today = localDateStr(), from = addDays(today, -days), end = addDays(today, -1);
   btn.disabled = true;
   try{
-    const px = {};
+    let px = {};
+    const cur = analysisCur;
     for(let k = 0; k < ids.length; k++){
       out.innerHTML = `<div class="muted">下載歷史價格中…（${k + 1}/${ids.length}：${esc(coinSymbol(ids[k]))}）</div>`;
       px[ids[k]] = await getUsdHistory(ids[k], from);
     }
     const dates = [];
     for(let d = from; d <= end; d = addDays(d, 1)) dates.push(d);
+    if(cur === 'TWD'){ const r = await toTwdPrices(px, dates); px = r.px; note += r.note; }
     const missing = ids.filter(id=>!dates.some(d=>px[id][d] > 0));
     if(missing.length){
       out.innerHTML = `<div class="warn">找不到這些幣的歷史價格，無法回測：${missing.map(id=>esc(coinSymbol(id))).join('、')}（可以先把它們的目標設為 0）。</div>`;
@@ -137,7 +159,7 @@ async function runBacktest(){
     out.innerHTML = `<div style="font-size:13px;margin:6px 0;">配置：${ids.sort((a, b)=>weights[b] - weights[a]).map(id=>`${esc(coinSymbol(id))} ${(weights[id] * 100).toFixed(1)}%`).join('、')}${note ? `<br><span class="muted">${note}</span>` : ''}</div>
       <div class="table-wrap"><table><thead><tr><th>策略</th><th>期末價值（期初 100）</th><th>總報酬</th><th>年化報酬</th><th>年化波動度</th><th>最大回撤</th><th>再平衡次數</th><th>手續費合計</th></tr></thead>
       <tbody>${rows}</tbody></table></div>
-      <div class="muted" style="font-size:13px;">${start} ～ ${res[0].dates[res[0].dates.length - 1]}，每日收盤價（USD）。手續費以每次再平衡的買賣金額 × ${fee}% 計算；沒有計入稅、滑價與出入金。過去的結果不代表未來。</div>`;
+      <div class="muted" style="font-size:13px;">${start} ～ ${res[0].dates[res[0].dates.length - 1]}，每日收盤價（以 ${cur} 計算）。手續費以每次再平衡的買賣金額 × ${fee}% 計算；沒有計入稅、滑價與出入金。過去的結果不代表未來。</div>`;
     btState = {res, labels: BT_STRATS.map(([m, l])=>m === 'threshold' ? `偏離 ${th}%` : l)};
     renderBacktestChart();
   }catch(e){

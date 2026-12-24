@@ -208,11 +208,10 @@ async function saveExchKeys(){
   removeJSON('exch_keys'); // 明文一律清掉
 }
 async function setExchPassword(){
-  const p1 = $('exch-lock-pass').value, p2 = $('exch-lock-pass2').value;
-  if(p1.length < 8){ alert('密碼至少 8 個字元。'); return; }
-  if(p1 !== p2){ alert('兩次輸入的密碼不一樣。'); return; }
+  const p1 = readNewPass('exch-lock-pass', 'exch-lock-pass2'), prev = exchPassMem;
+  if(p1 === null) return;
   exchPassMem = p1;
-  await saveExchKeys();
+  try{ await saveExchKeys(); }catch(e){ exchPassMem = prev; alert('加密失敗：' + e.message); return; }
   $('exch-lock-pass').value = ''; $('exch-lock-pass2').value = '';
   renderAccounts();
   $('acct-status').textContent = '交易所金鑰已加密保存；之後每次開網頁要輸入密碼解鎖才會查詢交易所餘額。';
@@ -233,24 +232,37 @@ function lockExchKeys(){
   exchKeys = []; exchPassMem = ''; exchLocked = true;
   renderAccounts();
 }
-async function removeExchPassword(){
-  if(exchLocked){ alert('請先解鎖。'); return; }
-  if(!confirm('移除密碼後，交易所金鑰會改回不加密保存在這台裝置。確定嗎？')) return;
-  exchPassMem = '';
-  await saveExchKeys();
+// 新密碼檢查：回傳密碼，不合格時提示並回傳 null
+function readNewPass(id1, id2){
+  const p1 = $(id1).value, p2 = $(id2).value;
+  if(p1.length < 8){ alert('加密密碼至少 8 個字元。'); return null; }
+  if(p1 !== p2){ alert('兩次輸入的加密密碼不一樣。'); return null; }
+  return p1;
+}
+// 忘記密碼：金鑰無法解開，只能全部清掉重新新增（投資組合、交易與錢包不受影響）
+function resetExchKeys(){
+  if(!exchLocked || !confirm('忘記密碼時無法解開已保存的金鑰，只能全部清除後重新新增。\n投資組合、交易紀錄和錢包地址都不會受影響。\n\n確定要清除這台裝置上的交易所金鑰嗎？')) return;
+  for(const k of exchSources()) delete acctBal[k.id];
+  saveJSON('acct_balances', acctBal);
+  removeJSON('exch_keys_enc'); removeJSON('exch_keys');
+  exchEnc = null; exchKeys = []; exchPassMem = ''; exchLocked = false;
   renderAccounts();
 }
 function renderExchLock(){
   const el = $('exch-lock');
   if(!el) return;
   if(exchLocked) el.innerHTML = `<b>🔒 交易所金鑰已鎖定</b>：輸入密碼解鎖後才會查詢交易所餘額（鎖定期間仍顯示上次查到的結果）。
-    <input type="password" id="exch-unlock-pass" placeholder="密碼" autocomplete="current-password" aria-label="交易所金鑰密碼"> <button class="btn" onclick="unlockExchKeys()">解鎖</button>`;
-  else if(exchEnc) el.innerHTML = `🔓 金鑰已加密保存，目前已解鎖。 <button class="btn soft" onclick="lockExchKeys()">鎖定</button> <button class="btn soft" onclick="removeExchPassword()">移除密碼</button>`;
-  else el.innerHTML = `${exchKeys.length ? '⚠ 金鑰目前<b>沒有加密</b>。' : ''}設定密碼加密金鑰（建議）：
+    <input type="password" id="exch-unlock-pass" placeholder="密碼" autocomplete="current-password" aria-label="交易所金鑰密碼"> <button class="btn" onclick="unlockExchKeys()">解鎖</button> <button class="btn soft" onclick="resetExchKeys()">忘記密碼</button>`;
+  else if(exchEnc) el.innerHTML = `🔓 金鑰已加密保存，目前已解鎖。 <button class="btn soft" onclick="lockExchKeys()">鎖定</button>`;
+  else if(!exchKeys.length) el.innerHTML = '';
+  else el.innerHTML = `<span class="warn">⚠ 已保存的金鑰目前<b>沒有加密</b>，請設定密碼：</span>
     <input type="password" id="exch-lock-pass" placeholder="新密碼（至少 8 字元）" autocomplete="new-password" aria-label="新密碼">
     <input type="password" id="exch-lock-pass2" placeholder="再輸入一次" autocomplete="new-password" aria-label="再輸入一次密碼">
     <button class="btn soft" onclick="setExchPassword()">設定密碼</button>
-    <span class="muted" style="font-size:13px;">忘記密碼只能刪除金鑰重新新增。</span>`;
+    <span class="muted" style="font-size:13px;">忘記密碼只能清除金鑰重新新增。</span>`;
+  enhanceSecrets(el);
+  // 還沒有加密密碼時，新增表單要一起設定
+  $('exch-new-pass-row').hidden = !!exchEnc || exchLocked;
 }
 const acctPfOf = src => portfolios.find(p=>p.id === src.pfId) || null;
 const shortAddr = a => a.length > 16 ? a.slice(0, 8) + '…' + a.slice(-6) : a;
@@ -487,6 +499,7 @@ function applyAccountBalances(pfId, coin, auto = false){
 }
 function renderAccounts(){
   const pfOpts = portfolios.map(p=>`<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
+  renderSyncOverview();
   document.querySelectorAll('.acct-pf').forEach(sel=>{
     const prev = sel.value;
     sel.innerHTML = pfOpts;
@@ -555,14 +568,20 @@ function addWallet(){
   renderAccounts();
   refreshAccounts(false);
 }
-function addExchKey(){
+async function addExchKey(){
   const ex = $('exch-ex').value, key = $('exch-key').value.trim(), secret = $('exch-secret').value.trim(), pass = $('exch-pass').value;
   if(exchLocked){ alert('交易所金鑰已鎖定，請先輸入密碼解鎖再新增。'); return; }
   if(!key || !secret){ alert('請填 API Key 和 Secret Key。'); return; }
   if(ex === 'okx' && !pass){ alert('OKX 的 API 需要 Passphrase（建立 API Key 時自己設定的密碼）。'); return; }
-  if(!confirm(`請確認這把 API Key 只有「讀取」權限，沒有開交易或提幣。\n金鑰會${exchPassMem ? '加密' : '（未加密）'}存在這台裝置的瀏覽器（不會備份或同步）。要新增嗎？`)) return;
-  exchKeys.push({id: newPfId(), ex, key, secret, pass: ex === 'okx' ? pass : '', pfId: $('exch-pf').value});
-  saveExchKeys();
+  const prev = exchPassMem, np = prev || readNewPass('exch-new-pass', 'exch-new-pass2'); // 一定要加密才能新增
+  if(!np) return;
+  if(!confirm('請確認這把 API Key 只有「讀取」權限，沒有開交易或提幣。\n金鑰會用你的密碼加密，存在這台裝置的瀏覽器（不會備份或同步）；之後每次開網頁要輸入密碼解鎖。要新增嗎？')) return;
+  const k = {id: newPfId(), ex, key, secret, pass: ex === 'okx' ? pass : '', pfId: $('exch-pf').value};
+  exchPassMem = np;
+  exchKeys.push(k);
+  try{ await saveExchKeys(); }
+  catch(e){ exchKeys = exchKeys.filter(x=>x !== k); exchPassMem = prev; alert('加密失敗，沒有新增：' + e.message); return; }
+  $('exch-new-pass').value = ''; $('exch-new-pass2').value = '';
   $('exch-key').value = ''; $('exch-secret').value = ''; $('exch-pass').value = '';
   renderAccounts();
   refreshAccounts(false);

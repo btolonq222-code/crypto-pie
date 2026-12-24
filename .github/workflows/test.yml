@@ -17,3 +17,7 @@ jobs:
         run: node tests/browser-test.js
         env:
           BROWSER: /usr/bin/google-chrome
+      - name: 瀏覽器測試：首屏與資料安全（離線）
+        run: node tests/browser-overview.js
+        env:
+          BROWSER: /usr/bin/google-chrome

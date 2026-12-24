@@ -295,7 +295,7 @@ function addCoinId(id){
   if(p.cryptos.includes(id)) return;
   p.cryptos.push(id);
   savePortfolios();
-  renderAll(lastPrices);
+  editTable(id, 'qty'); // 新加入的幣：直接進入編輯模式填數量
   renderAlertForm();
   renderTxSection();
   fetchPrices();
@@ -305,7 +305,8 @@ function removeCoinById(id){
   if(!p) return;
   const nTx = p.txs.filter(t=>t.coin === id).length;
   if(!confirm(`確定從「${p.name}」刪除 ${getCoinDisplayName(id)}？` + (nTx ? `\n這個幣種的 ${nTx} 筆交易紀錄也會一起刪除。` : ''))) return;
-  if(nTx) takeSnapshot(`刪除 ${coinSymbol(id)} 前`);
+  takeSnapshot(`刪除 ${coinSymbol(id)} 前`);
+  const old = {idx: p.cryptos.indexOf(id), holding: p.holding[id], cost: p.cost[id], target: p.target[id], txs: p.txs, price: lastPrices[id]};
   p.cryptos = p.cryptos.filter(c=>c !== id);
   p.txs = p.txs.filter(t=>t.coin !== id);
   delete p.holding[id]; delete p.cost[id]; delete p.target[id];
@@ -316,19 +317,41 @@ function removeCoinById(id){
   renderAlertForm();
   renderTxSection();
   scheduleFetch();
+  const pfId = p.id;
+  pushUndo(`已從「${p.name}」刪除 ${coinSymbol(id)}`, ()=>{
+    const q = portfolios.find(x=>x.id === pfId);
+    if(!q || q.cryptos.includes(id)) return false; // 之後又重新加入：不覆蓋
+    q.cryptos.splice(Math.min(old.idx, q.cryptos.length), 0, id);
+    for(const k of ['holding', 'cost', 'target']) if(old[k] !== undefined) q[k][id] = old[k];
+    restoreTxs(q, old.txs, old.txs.filter(t=>t.coin === id));
+    if(old.price && !lastPrices[id]){ lastPrices[id] = old.price; saveLastPrices(); }
+  });
 }
-function updateField(id, field, raw){
+// 編輯模式下修改數量、均價、目標 %：去掉浮點尾數，大幅修改先確認，改完可以復原
+function updateField(id, field, raw, input){
   const p = curPf();
   if(!p) return;
   if(field !== 'target' && isTxCoin(p, id)) return; // 由交易紀錄計算，不能手動改
-  const key = {qty:'holding', cost:'cost', target:'target'}[field];
-  let v = parseFloat(raw);
-  if(String(raw).trim() === '' || isNaN(v) || v < 0) delete p[key][id];
-  else { if(field === 'target') v = Math.min(v, 100); p[key][id] = v; }
-  savePortfolios();
+  const key = {qty:'holding', cost:'cost', target:'target'}[field], label = {qty:'持有數量', cost:'買入均價', target:'目標 %'}[field];
+  const old = p[key][id], text = String(raw).trim();
   // 延後重畫，讓 Tab 先把焦點移到下一格（重畫時會還原焦點）
-  setTimeout(()=>renderAll(lastPrices), 0);
+  const done = v => { if(input) input.value = v ? v : ''; setTimeout(()=>renderAll(lastPrices), 0); };
+  let v = text === '' ? null : parseFloat(text);
+  if(v !== null && (!isFinite(v) || v < 0)){ alert(`${label}要是 0 以上的數字，已保留原本的內容。`); done(old); return; }
+  if(v !== null) v = cleanNum(field === 'target' ? Math.min(v, 100) : v, field);
+  if((old || 0) === (v || 0) || (old && v === cleanNum(old, field))){ done(old); return; } // 沒有實際改變
+  const show = x => x ? (field === 'target' ? x + '%' : field === 'cost' ? fmtPrice(x, 'zh-TW') + ' TWD' : fmtQty(x)) : '（空白）';
+  if(isBigChange(field, old, v) && !confirm(`${coinSymbol(id)} 的${label}要從 ${show(old)} 改成 ${show(v)}，變動很大，確定嗎？`)){ done(old); return; }
+  if(v === null) delete p[key][id]; else p[key][id] = v;
+  savePortfolios();
+  done(v);
   if(field === 'qty') scheduleFetch();
+  const pfId = p.id;
+  pushUndo(()=>`${coinSymbol(id)} ${label}：${M(show(old))} → ${M(show(v))}`, ()=>{
+    const q = portfolios.find(x=>x.id === pfId);
+    if(!q || !q.cryptos.includes(id) || (field !== 'target' && isTxCoin(q, id))) return false;
+    if(old === undefined) delete q[key][id]; else q[key][id] = old;
+  });
 }
 // 連續修改時合併成一次抓價，避免被 API 限流
 let fetchTimer = null;
@@ -353,6 +376,8 @@ function switchPortfolio(id){
   fixActivePf();
   localStorage.setItem('active_portfolio', activePf);
   hidePicker();
+  closeOpening();
+  tableEdit = false; // 換投資組合就回到檢視模式
   renderPortfolioSelect();
   renderAll(lastPrices);
   renderTxSection();
@@ -381,11 +406,16 @@ function deletePortfolio(){
   if(!p || portfolios.length <= 1) return;
   if(!confirm(`確定刪除投資組合「${p.name}」？裡面的幣種、數量、成本和交易紀錄都會刪除（歷史走勢不受影響）。`)) return;
   takeSnapshot(`刪除投資組合「${p.name}」前`);
+  const idx = portfolios.indexOf(p);
   portfolios = portfolios.filter(x=>x !== p);
   savePortfolios();
   switchPortfolio(portfolios[0].id); // 會重畫交易紀錄
   renderAlertForm();
   scheduleFetch();
+  pushUndo(`已刪除投資組合「${p.name}」`, ()=>{
+    if(portfolios.some(x=>x.id === p.id)) return false;
+    portfolios.splice(Math.min(idx, portfolios.length), 0, p);
+  });
 }
 
 /* ================= API 請求（限流時自動重試） ================= */
@@ -836,6 +866,8 @@ let lastView = null;
 function renderAll(prices, saveHist = false){
   const view = computeView(prices);
   lastView = view;
+  renderTableTools();
+  renderOverview(view);
   renderTable(view);
   renderSummary(view);
   renderPieChart(view);
@@ -896,17 +928,16 @@ function renderTable(view){
              start: ae.selectionStart, end: ae.selectionEnd};
   }
   const cols = [
-    {t:'幣種', s:'name'}, {t:'價格 (USD)', s:'usd'}, {t:'價格 (TWD)', s:'usd'}, {t:'24h', s:'chg24'}, {t:'持有數量'},
-    {t:'持有價值 (TWD)', s:'vTWD'}, {t:'占比', s:'vTWD'}, {t:'買入均價 (TWD)'},
+    {t:'幣種', s:'name'}, {t:'價格 (TWD)', s:'usd'}, {t:'價格 (USD)'}, {t:'24h', s:'chg24'}, {t:'持有數量'},
+    {t:'持有價值 (TWD)', s:'vTWD'}, {t:'占比'}, {t:'買入均價 (TWD)'},
     {html:`<span class="sortable" data-sort="pnl" role="button" tabindex="0">未實現損益 (TWD)${sortInd('pnl')}</span> <span class="sortable" data-sort="pnlPct" role="button" tabindex="0" title="依損益百分比排序" aria-label="依損益百分比排序">%${sortInd('pnlPct')}</span>`, sort: ['pnl', 'pnlPct']}
   ];
-  if(view.editable) cols.push({t:'目標 %'}, {t:''});
-  // 目前排序欄位標上 aria-sort（價格 USD/TWD、持有價值/占比共用同一個排序鍵，只標第一欄）
-  const ariaDone = new Set();
+  const editing = view.editable && tableEdit; // 檢視模式：全部是文字，也沒有刪除按鈕
+  if(view.editable) cols.push({t:'目標 %'});
+  if(editing) cols.push({t:''});
+  // 每個排序鍵只對應一個欄位（USD 價格、占比和旁邊的欄位順序相同，不另外排序），箭頭與 aria-sort 只會出現一個
   const ariaSort = keys => {
-    const k = keys.find(x=>x === tableSort.key);
-    if(!k || ariaDone.has(k)) return '';
-    ariaDone.add(k);
+    if(!keys.includes(tableSort.key)) return '';
     return ` aria-sort="${tableSort.dir === 'desc' ? 'descending' : 'ascending'}"`;
   };
   table.querySelector('thead').innerHTML = `<tr>${cols.map(c=>c.html ? `<th${ariaSort(c.sort)}>${c.html}</th>` :
@@ -920,17 +951,17 @@ function renderTable(view){
   const FIELD_LABEL = {qty: '持有數量', cost: '買入均價（台幣）', target: '目標 %'};
   let rowSym = '';
   const numInput = (field, v, cls = '') =>
-    `<input type="number" min="0" step="any" class="${cls}" data-field="${field}" aria-label="${esc(rowSym + ' ' + FIELD_LABEL[field])}" value="${v !== undefined && v !== null && v !== 0 ? esc(v) : ''}">`;
+    `<input type="number" min="0" step="any" class="${cls}" data-field="${field}" aria-label="${esc(rowSym + ' ' + FIELD_LABEL[field])}" value="${v !== undefined && v !== null && v !== 0 ? esc(cleanNum(v, field)) : ''}">`;
   const txBadge = '<span class="tx-badge" title="由交易紀錄計算，請在下方「交易紀錄」修改">📒</span>';
   tbody.innerHTML = sortRows(view.rows).map(r=>{
     const p = view.pf;
     const fromTx = p && isTxCoin(p, r.id);
     rowSym = coinSymbol(r.id);
     // 可編輯欄位：隱私模式或由交易紀錄計算時改成純文字
-    const qtyCell = !p || fromTx || privacyOn
+    const qtyCell = !editing || fromTx || privacyOn
       ? (r.qty ? M(fmtQty(r.qty)) : '-') + (fromTx ? txBadge : '')
       : numInput('qty', p.holding[r.id]);
-    const costCell = !p || fromTx || privacyOn
+    const costCell = !editing || fromTx || privacyOn
       ? (r.avgCost ? M(fmtPrice(r.avgCost, 'zh-TW')) : '-') + (fromTx ? txBadge : '')
       : numInput('cost', p.cost[r.id]);
     const chg = r.chg24 === null ? '-' :
@@ -939,16 +970,16 @@ function renderTable(view){
       `<span class="${signCls(r.pnl)}">${M(fmtSigned(r.pnl, 0))}${r.pnlPct !== null ? `（${fmtPct(r.pnlPct)}）` : ''}</span>`;
     return `<tr data-coin="${esc(r.id)}">
       <td class="coin-cell" data-label="幣種"><span class="coin-name">${esc(coinName(r.id))}</span><span class="coin-sym">${esc(coinSymbol(r.id))}</span></td>
-      <td data-label="價格 (USD)">${fmtPrice(r.usd, 'en-US')}</td>
       <td data-label="價格 (TWD)">${fmtPrice(r.twd, 'zh-TW')}</td>
+      <td data-label="價格 (USD)">${fmtPrice(r.usd, 'en-US')}</td>
       <td data-label="24h">${chg}</td>
       <td data-label="持有數量">${qtyCell}</td>
       <td data-label="持有價值 (TWD)">${r.vTWD ? M(fmtMoney(r.vTWD)) : '-'}</td>
       <td data-label="占比">${r.pct ? r.pct.toFixed(2) + '%' : '-'}</td>
       <td data-label="買入均價 (TWD)">${costCell}</td>
       <td data-label="未實現損益 (TWD)">${pnl}</td>
-      ${p ? `<td data-label="目標 %">${numInput('target', p.target[r.id], 'narrow')}</td>
-             <td class="no-label"><button class="btn danger" data-del="1" aria-label="刪除 ${esc(coinSymbol(r.id))}">刪除</button></td>` : ''}
+      ${p ? `<td data-label="目標 %">${editing ? numInput('target', p.target[r.id], 'narrow') : r.target ? cleanNum(r.target, 'target') + '%' : '-'}</td>` : ''}
+      ${editing ? `<td class="no-label"><button class="btn danger" data-del="1" aria-label="刪除 ${esc(coinSymbol(r.id))}">刪除</button></td>` : ''}
     </tr>`;
   }).join('');
 
@@ -965,17 +996,7 @@ function renderTable(view){
 
 function renderSummary(view){
   const lines = [];
-  const scope = view.pf ? '' : '<span class="sub">（全部投資組合合併）</span>';
-  lines.push(`資產總價值 (USD)：${M(fmtMoney(view.totalUSD))}${scope}`);
-  lines.push(`資產總價值 (TWD)：${M(fmtMoney(view.totalTWD))}`);
-  // 24 小時變化：用各幣種漲跌幅反推 24 小時前的價值
-  const withChg = view.rows.filter(r=>r.vTWD > 0 && r.chg24 !== null && r.chg24 > -100);
-  if(withChg.length){
-    const prev = withChg.reduce((s,r)=>s + r.vTWD / (1 + r.chg24/100), 0);
-    const cur = withChg.reduce((s,r)=>s + r.vTWD, 0);
-    const diff = cur - prev;
-    lines.push(`<span class="sub">24 小時變化：<span class="${signCls(diff)}">${M(fmtSigned(diff, 0) + ' TWD')}（${fmtPct(prev > 0 ? diff / prev * 100 : 0)}）</span></span>`);
-  }
+  // 總值與 24 小時變化顯示在最上方的 KPI 卡（overview.js），這裡只列成本與損益
   const withCost = view.rows.filter(r=>r.pnl !== null);
   const pl = [];
   if(withCost.length){
@@ -1147,9 +1168,14 @@ function saveHistory(totalUSD, totalTWD, cost){
   renderHistoryChartAndStats();
 }
 
-let histView = Object.assign({range:180, cur:'USD'}, loadJSON('hist_view', {}));
+let histView = Object.assign({range:180, cur:'TWD'}, loadJSON('hist_view', {}));
+// 舊版預設 USD，而且只要切過期間就會一起存下來：改版後第一次開頁統一改成 TWD，之後記住使用者的選擇
+if(localStorage.getItem('twd_default') !== '1'){
+  histView.cur = 'TWD';
+  try{ saveJSON('hist_view', histView); localStorage.setItem('twd_default', '1'); }catch(e){}
+}
 if(![7,30,90,180,365,0].includes(histView.range)) histView.range = 180;
-if(!['USD','TWD'].includes(histView.cur)) histView.cur = 'USD';
+if(!['USD','TWD'].includes(histView.cur)) histView.cur = 'TWD';
 function setHistView(patch){
   Object.assign(histView, patch);
   saveJSON('hist_view', histView);
@@ -1393,13 +1419,15 @@ function renderAlertForm(){
   if([...sel.options].some(o=>o.value === prev)) sel.value = prev;
   updateAlertFormUI();
 }
+const alertCurPref = () => localStorage.getItem('alert_cur') === 'USD' ? 'USD' : 'TWD';
 // 配置偏離提醒不需要 ≥/≤ 和幣別
 function updateAlertFormUI(){
   const drift = $('alert-target').value.startsWith('__drift:'), isTotal = $('alert-target').value === '__total';
   // 「未實現損益 %」只給總資產、「占總資產 %」只給單一幣種
   const curSel = $('alert-cur');
   for(const o of curSel.options){ o.hidden = o.value === 'PNL' ? !isTotal : o.value === 'SHARE' ? isTotal : false; o.disabled = o.hidden; }
-  if(curSel.selectedOptions[0] && curSel.selectedOptions[0].hidden) curSel.value = 'USD';
+  if(curSel.selectedOptions[0] && curSel.selectedOptions[0].hidden) curSel.value = alertCurPref();
+  if(curSel.value === 'USD' || curSel.value === 'TWD') localStorage.setItem('alert_cur', curSel.value); // 記住上次用的幣別
   const pct = !drift && curSel.value === 'PCT';
   const op = $('alert-op'), want = pct ? 'pct' : 'abs';
   if(op.dataset.mode !== want){
@@ -1611,6 +1639,10 @@ function renderTxSection(){
   const undoN = li && p && li.pfId === p.id ? p.txs.filter(t=>t.batch === li.batch).length : 0;
   $('tx-import-undo').hidden = !undoN;
   $('tx-import-undo').textContent = `復原上次匯入（${undoN} 筆）`;
+  $('tx-opening').hidden = !p || !openingCoins(p).length;
+  const op = p && lastOpening(p);
+  $('tx-opening-undo').hidden = !op;
+  if(op) $('tx-opening-undo').textContent = `撤銷期初交易（${op.txs.length} 筆）`;
   const zeroIns = p ? p.txs.filter(t=>t.type === 'in' && !(t.price > 0)).length : 0;
   $('tx-value-ins').hidden = !zeroIns;
   $('tx-value-ins').textContent = `替零成本轉入估價（${zeroIns} 筆）`;
@@ -2260,6 +2292,7 @@ function deleteTx(pfId, txId){
   // 幣換幣的另一半
   const mates = t.link ? p.txs.filter(x=>x !== t && x.link === t.link) : [];
   if(mates.length && confirm(`這筆是幣換幣的其中一筆，要一起刪除另一筆嗎？\n${mates.map(x=>`${x.date} ${txTypeOf(x).label} ${fmtQty(x.qty)} ${coinSymbol(x.coin)}`).join('\n')}\n\n按「取消」只刪除這一筆。`)) rm.push(...mates);
+  const orig = p.txs;
   p.txs = p.txs.filter(x=>!rm.includes(x));
   // 這個幣種的交易全刪光了：數量與均價也一起清掉（原本就是由交易算出來的）
   for(const c of new Set(rm.map(x=>x.coin))) if(!p.txs.some(x=>x.coin === c)){ delete p.holding[c]; delete p.cost[c]; }
@@ -2268,6 +2301,13 @@ function deleteTx(pfId, txId){
   renderAll(lastPrices);
   renderTxSection();
   scheduleFetch();
+  pushUndo(`已刪除 ${rm.length} 筆交易（${[...new Set(rm.map(x=>coinSymbol(x.coin)))].join('、')}）`, ()=>{
+    const q = portfolios.find(x=>x.id === pfId);
+    if(!q || rm.some(x=>!q.cryptos.includes(x.coin))) return false;
+    // 刪光交易後又手動填了持倉：放回交易會蓋掉它，不復原
+    if(rm.some(x=>!isTxCoin(q, x.coin) && Number(q.holding[x.coin]) > 0)) return false;
+    restoreTxs(q, orig, rm);
+  });
 }
 
 
@@ -2327,17 +2367,19 @@ function downloadBlob(filename, blob){
 }
 /* ================= 本機還原點 ================= */
 // 大幅修改前自動保存投資組合、提醒、排程、錢包與設定（不含歷史走勢），存在 IndexedDB（pf_snapshots）
-const SNAP_MAX = 10;
+const SNAP_MAX = 10, SNAP_AUTO_MAX = 7; // 大幅修改前的 10 份、定期自動備份的 7 份，分開計算才不會互相擠掉
 function snapshotData(){ const b = buildBackup(); delete b.asset_history; return b; }
-function takeSnapshot(reason, manual = false){
+function takeSnapshot(reason, manual = false, auto = false){
   try{
     const list = loadJSON('pf_snapshots', []) || [];
     const data = snapshotData();
     // 和最近一份一樣就不重複保存（手動建立除外）
     if(!manual && list.length && JSON.stringify(list[0].data.portfolios) === JSON.stringify(data.portfolios)) return false;
-    list.unshift({id: newPfId(), ts: Date.now(), reason: String(reason || ''), data});
-    saveJSON('pf_snapshots', list.slice(0, SNAP_MAX));
+    list.unshift({id: newPfId(), ts: Date.now(), reason: String(reason || ''), ...(auto ? {auto: true} : {}), data});
+    let a = 0, n = 0;
+    saveJSON('pf_snapshots', list.filter(x=>x.auto ? ++a <= SNAP_AUTO_MAX : ++n <= SNAP_MAX));
     renderSnapshots();
+    renderSyncOverview();
     return true;
   }catch(e){ console.warn('建立還原點失敗', e); return false; }
 }
@@ -2359,7 +2401,7 @@ function onSnapClick(e){
   if(!x) return;
   const act = b.dataset.snapAct;
   if(act === 'dl') downloadBlob(`crypto_snapshot_${localDateStr(new Date(x.ts))}.json`, new Blob([JSON.stringify(x.data, null, 2)], {type: 'application/json'}));
-  else if(act === 'del'){ saveJSON('pf_snapshots', list.filter(s=>s !== x)); renderSnapshots(); }
+  else if(act === 'del'){ if(confirm(`確定刪除 ${fmtTime(x.ts)}（${x.reason}）的還原點？`)){ saveJSON('pf_snapshots', list.filter(s=>s !== x)); renderSnapshots(); renderSyncOverview(); } }
   else if(act === 'restore' && confirm(`還原到 ${fmtTime(x.ts)}（${x.reason}）的資料？\n目前的投資組合、交易、提醒和排程會被取代（歷史走勢不變）；還原前會先自動保存一份目前的資料。`)){
     applyBackupData(x.data, {snapReason: '還原前'});
     markLocalChange();
@@ -2386,6 +2428,8 @@ function applyBackupData(data, {mergeHistory = false, snapReason = '套用備份
   else if(data && data.cryptos && data.holding) pfs = [normalizePortfolio({id:'p1', name:'我的資產', cryptos:data.cryptos, holding:data.holding})]; // 舊版備份
   if(!pfs) return false;
   portfolios = pfs;
+  clearUndo(); // 整份資料換掉了，之前的復原步驟不再適用
+  closeOpening();
   saveJSON('portfolios', portfolios);
   activePf = data.active_portfolio || portfolios[0].id;
   fixActivePf();
@@ -2413,22 +2457,35 @@ function applyBackupData(data, {mergeHistory = false, snapReason = '套用備份
   fetchPrices();
   return true;
 }
-function exportData(){ downloadBackup('crypto_assets_backup_' + localDateStr() + '.json'); }
+function exportData(){ downloadBackup('crypto_assets_backup_' + localDateStr() + '.json'); noteBackup('手動匯出'); }
 
-let autoBackupEnabled = localStorage.getItem('auto_backup_enabled') !== '0';
-function setAutoBackup(on){
-  autoBackupEnabled = on;
-  localStorage.setItem('auto_backup_enabled', on ? '1' : '0');
-  $('backup-tip').hidden = !on;
-  if(on) autoBackupIfNeeded();
+// 自動備份：dest = snap（本機還原點，預設）／file（下載檔案），freq = daily／weekly／off
+// 舊版只有「每日自動下載」開關（auto_backup_enabled）：原本關閉的維持關閉，其餘改成每日存本機還原點
+let backupCfg = loadJSON('backup_cfg', null) || {dest: 'snap', freq: localStorage.getItem('auto_backup_enabled') === '0' ? 'off' : 'daily'};
+if(!['snap', 'file'].includes(backupCfg.dest)) backupCfg.dest = 'snap';
+if(!['daily', 'weekly', 'off'].includes(backupCfg.freq)) backupCfg.freq = 'daily';
+function renderBackupCfg(){
+  $('backup-freq').value = backupCfg.freq;
+  $('backup-dest').value = backupCfg.dest;
+  $('backup-dest').disabled = backupCfg.freq === 'off';
+  const often = backupCfg.freq === 'weekly' ? '每週' : '每天';
+  $('backup-tip').textContent = backupCfg.freq === 'off' ? '※ 自動備份已關閉，請記得定期按「匯出」。'
+    : backupCfg.dest === 'snap' ? `※ ${often}第一次開頁時存一份本機還原點（資料有變動才存，保留最近 ${SNAP_AUTO_MAX} 份），不會下載檔案。清除瀏覽器資料時會一起消失，仍建議偶爾按「匯出」或使用雲端同步。`
+    : `※ ${often}自動下載一份 crypto_assets_YYYY-MM-DD.json，請定期刪除「下載」資料夾裡的舊檔。`;
 }
-// 每日自動備份：每天（本地日期）第一次開啟頁面、或頁面跨日仍開著時，自動下載一次
+function setBackupCfg(patch){
+  Object.assign(backupCfg, patch);
+  saveJSON('backup_cfg', backupCfg);
+  localStorage.removeItem('last_auto_backup_date'); // 改設定後馬上照新設定備份一次
+  renderBackupCfg();
+  autoBackupIfNeeded();
+}
+// 每天（本地日期）或每週第一次開啟頁面、或頁面跨日仍開著時執行
 function autoBackupIfNeeded(){
-  if(!autoBackupEnabled) return;
   const today = localDateStr();
-  if(localStorage.getItem('last_auto_backup_date') === today) return;
-  if(!allCoinIds().length) return;
-  downloadBackup('crypto_assets_' + today + '.json');
+  if(!allCoinIds().length || !autoBackupDue(backupCfg.freq, localStorage.getItem('last_auto_backup_date'), today)) return;
+  if(backupCfg.dest === 'file'){ downloadBackup('crypto_assets_' + today + '.json'); noteBackup('自動下載'); }
+  else takeSnapshot(backupCfg.freq === 'weekly' ? '每週自動備份' : '每日自動備份', false, true);
   localStorage.setItem('last_auto_backup_date', today);
 }
 function importData(e){
@@ -2483,7 +2540,9 @@ async function gh(method, path, body){
   if(r.status === 401) throw new Error('token 無效或已過期');
   if(r.status === 404) throw new Error('找不到這個 Gist（ID 錯誤，或 token 沒有 gist 權限）');
   if(!r.ok) throw new Error(`GitHub 回應 HTTP ${r.status}`);
-  return r.json();
+  const j = await r.json();
+  if(j && j.owner && j.owner.login) syncInfo.owner = String(j.owner.login); // 顯示同步到哪個帳號
+  return j;
 }
 async function fetchRemote(){
   const g = await gh('GET', `/gists/${encodeURIComponent(syncCfg.gist)}`);
@@ -2502,6 +2561,7 @@ function setSyncStatus(msg, warn){
   el.textContent = msg;
   el.className = warn ? 'warn' : 'muted';
   $('sync-toggle').title = msg;
+  if(/^(上傳|下載)失敗/.test(msg)) noteSync({errAt: Date.now(), err: msg});
 }
 function renderSyncBtn(){ $('sync-toggle').textContent = syncCfg.auto && syncCfg.token ? '☁ 自動同步中' : '☁ 雲端同步'; }
 function toggleSyncPanel(){
@@ -2517,11 +2577,13 @@ function saveSyncCfg(){
   const n = {token: $('sync-token').value.trim(), gist: $('sync-gist').value.trim().replace(/[#?].*$/, '').replace(/.*\//, ''),
              pass: $('sync-pass').value, auto: $('sync-auto').checked};
   if(n.gist !== syncCfg.gist || n.pass !== syncCfg.pass) syncState = {}; // 換了 Gist 或密碼：重新判斷新舊
+  if(n.gist !== syncCfg.gist || n.token !== syncCfg.token){ syncInfo = {}; saveJSON('sync_info', syncInfo); } // 換了帳號或 Gist：舊的紀錄不適用
   syncCfg = n;
   saveJSON('sync_cfg', syncCfg);
   saveJSON('sync_state', syncState);
   $('sync-gist').value = n.gist;
   renderSyncBtn();
+  renderSyncOverview();
   setSyncStatus(n.token ? '設定已儲存。' : '設定已儲存（沒有 token，不會同步）。');
   if(n.auto && n.token) n.gist ? syncPull(false) : syncPush(false);
 }
@@ -2551,7 +2613,8 @@ async function syncPush(manual){
     }
     syncState = {lastSyncAt: updatedAt, remoteAt: updatedAt};
     saveJSON('sync_state', syncState);
-    setSyncStatus(`已上傳（${fmtTime(Date.now())}）。Gist ID：${syncCfg.gist}`);
+    setSyncStatus(`已上傳（${fmtTime(Date.now())}）。`);
+    noteSync({okAt: Date.now(), kind: '上傳'});
   }catch(e){ setSyncStatus('上傳失敗：' + e.message, true); }
   finally{ syncBusy = false; }
 }
@@ -2570,6 +2633,7 @@ async function syncPull(manual){
     const remoteNew = rAt > (syncState.remoteAt || 0);
     if(!manual && !remoteNew){
       setSyncStatus(`已是最新（${fmtTime(Date.now())} 檢查）`);
+      if(!localDirty) noteSync({okAt: Date.now(), kind: '已是最新'});
       pushAfter = localDirty && syncCfg.auto;
       return;
     }
@@ -2588,6 +2652,7 @@ async function syncPull(manual){
     syncState = {lastSyncAt: rAt, remoteAt: rAt};
     saveJSON('sync_state', syncState);
     setSyncStatus(`已從雲端更新（資料修改於 ${fmtTime(rAt)}）`);
+    noteSync({okAt: Date.now(), kind: '下載'});
   }catch(e){ setSyncStatus('下載失敗：' + e.message, true); }
   finally{
     syncBusy = false;
@@ -2653,8 +2718,8 @@ function renderAutoUpdateUI(){
   toggleBtn.innerText = autoupdateEnable ? '關閉自動刷新' : '開啟自動刷新';
   toggleBtn.classList.toggle('active', autoupdateEnable);
   statusSpan.innerHTML = autoupdateEnable
-    ? `<span title="分頁在背景時暫停自動刷新；有啟用中的價格提醒時，背景改成每 5 分鐘檢查一次">自動每 1 分鐘刷新幣價（背景時暫停），倒數 <span id="autoupdate-timer">${autoupdateCountdown}</span> 秒</span>`
-    : `<span class="warn">已關閉自動刷新</span>`;
+    ? `<span title="分頁在背景時暫停自動刷新；有啟用中的價格提醒時，背景改成每 5 分鐘檢查一次">每分鐘更新，倒數 <span id="autoupdate-timer">${autoupdateCountdown}</span> 秒</span>`
+    : `<span class="warn">自動刷新已關閉</span>`;
 }
 function toggleAutoUpdate(){
   autoupdateEnable = !autoupdateEnable;
@@ -2674,6 +2739,7 @@ function togglePrivacy(){
   privacyOn = !privacyOn;
   localStorage.setItem('privacy_mode', privacyOn ? '1' : '0');
   applyPrivacyUI();
+  hideToast(); // 提示裡可能有數量
   renderAll(lastPrices);
   renderHistoryChartAndStats();
   renderAlerts();
@@ -2729,7 +2795,7 @@ function renderAllKlines(){
     const old = existing.get(cid);
     if(old){
       // 幣種清單晚到時，順便更新收起中區塊的標題
-      if(!klineOpened.has(cid)) old.querySelector('.kline-title').textContent = `${getCoinDisplayName(cid)} K線`;
+      if(!klineOpened.has(cid)) old.querySelector('.kline-title').textContent = klineTitle(cid);
       continue;
     }
     const div = document.createElement('div');
@@ -2741,8 +2807,9 @@ function renderAllKlines(){
     if(klineOpened.has(cid)) loadKline(div); else showKlineClosed(div);
   }
 }
+const klineTitle = cid => `${getCoinDisplayName(cid)} K 線（以 USDT 計價）`;
 function showKlineClosed(div){
-  div.querySelector('.kline-title').textContent = `${getCoinDisplayName(div.dataset.coin)} K線`;
+  div.querySelector('.kline-title').textContent = klineTitle(div.dataset.coin);
   if(div._klineDone) div._klineDone(); // 收起時不必再等這個 iframe，讓下一個開始載入
   div.querySelector('.kline-body').innerHTML = '';
   delete div.dataset.failed;
@@ -2788,7 +2855,8 @@ async function runLoadKline(div){
   }
   if(symbol){
     const tvSrc = `https://tw.tradingview.com/widgetembed/?symbol=${encodeURIComponent(symbol)}&interval=60&hidetoptoolbar=1&theme=${theme === 'dark' ? 'dark' : 'light'}&style=1&timezone=Asia/Taipei&saveimage=0&toolbarbg=f1f3f6`;
-    div.querySelector('.kline-title').textContent = `${name} (${symbol}) K線`;
+    const [ex, pair] = symbol.split(':'), quote = /USDT$/.test(pair || '') ? 'USDT' : '';
+    div.querySelector('.kline-title').textContent = `${name} K 線｜${ex} ${quote ? pair.slice(0, -4) + '/' + quote : pair}${quote ? '，以 ' + quote + ' 計價' : ''}`;
     body.innerHTML = `<iframe src="${esc(tvSrc)}"></iframe>`;
     btn.disabled = false; btn.textContent = '隱藏 K 線';
     // 等這個 iframe 載完（或逾時、或被收起）才輪到下一個
@@ -2844,8 +2912,7 @@ async function renderStorageInfo(){
 }
 /* ---------- 分頁 ---------- */
 const TABS = ['assets', 'tx', 'hist', 'analysis', 'accounts', 'alerts', 'kline', 'all'];
-let mainTab = localStorage.getItem('main_tab');
-if(!TABS.includes(mainTab)) mainTab = 'assets';
+let mainTab = 'assets'; // 進站一律從資產總覽開始；main_tab 只給滑動切換判斷目前分頁
 // 手機：在內容區左右滑動切換分頁（表格、圖表、輸入框、K 線裡的滑動不算）
 function initSwipeTabs(){
   let sx = 0, sy = 0, ok = false;
@@ -2867,6 +2934,7 @@ function initSwipeTabs(){
 }
 function setTab(t, scroll = false){
   if(!TABS.includes(t)) return;
+  if(mainTab !== t) maskSecrets();
   mainTab = t;
   localStorage.setItem('main_tab', t);
   document.querySelectorAll('#main-tabs button').forEach(b=>{
@@ -2914,8 +2982,9 @@ function initApp(){
   applyPrivacyUI();
   renderAutoUpdateUI();
   $('api-provider').value = selectedApi;
-  $('auto-backup').checked = autoBackupEnabled;
-  $('backup-tip').hidden = !autoBackupEnabled;
+  renderBackupCfg();
+  $('alert-cur').value = alertCurPref();
+  setAnalysisCur(analysisCur);
   cleanStoredHistory();
   renderPortfolioSelect();
   renderCachedPrices();
@@ -2929,6 +2998,7 @@ function initApp(){
   $('snap-wrap').addEventListener('toggle', renderSnapshots);
   $('snap-list').addEventListener('click', onSnapClick);
   renderWorkerForm();
+  initOverview();
   if(workerOn()) setTimeout(workerTick, 3000);
   initialized = true;
   fetchPrices();
@@ -2958,7 +3028,7 @@ function initApp(){
   assetTable.addEventListener('change', e=>{
     const t = e.target;
     if(!t.dataset || !t.dataset.field) return;
-    updateField(t.closest('tr').dataset.coin, t.dataset.field, t.value);
+    updateField(t.closest('tr').dataset.coin, t.dataset.field, t.value, t);
   });
   assetTable.addEventListener('keydown', e=>{
     const s = e.target.closest('[data-sort]');

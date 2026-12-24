@@ -59,7 +59,7 @@ const ctx = {
 ctx.window = ctx; ctx.globalThis = ctx; ctx.self = ctx;
 vm.createContext(ctx);
 // 和 index.html 的 APP_FILES 同樣的順序
-for(const f of ['calc.js', 'app.js', 'import.js', 'tx-tools.js', 'analysis.js', 'accounts.js']) vm.runInContext(src(f), ctx, {filename: f});
+for(const f of ['calc.js', 'app.js', 'import.js', 'tx-tools.js', 'analysis.js', 'overview.js', 'accounts.js']) vm.runInContext(src(f), ctx, {filename: f});
 const run = code => vm.runInContext(code, ctx);
 
 // ---------- 小型測試框架（支援 async 測試，依序執行） ----------

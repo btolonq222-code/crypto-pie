@@ -2,9 +2,9 @@
 // - 自己的檔案（index.html 等）：網路優先，失敗才用快取 → 更新後重新整理就會拿到新版
 // - jsDelivr 上的 Chart.js（版本已固定）：快取優先
 // - 幣價、匯率、TradingView 等 API：不攔截，由頁面自己處理失敗（會顯示上次成功的價格）
-const CACHE = 'crypto-pie-v5';
+const CACHE = 'crypto-pie-v6';
 const SHELL = [
-  './', './index.html', './app.css', './calc.js', './app.js', './import.js', './tx-tools.js', './accounts.js', './analysis.js', './manifest.webmanifest',
+  './', './index.html', './app.css', './calc.js', './app.js', './import.js', './tx-tools.js', './accounts.js', './analysis.js', './overview.js', './manifest.webmanifest',
   './icons/icon.svg', './icons/icon-192.png', './icons/icon-512.png',
   'https://cdn.jsdelivr.net/npm/chart.js@4.6.3',
   'https://cdn.jsdelivr.net/npm/chartjs-plugin-datalabels@2.2.0'

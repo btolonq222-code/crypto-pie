@@ -596,4 +596,51 @@ module.exports = ({test, section, run, eq, near, ok, setPortfolio})=>{
     ok(r.med > 2.2e6 && r.med < 3.0e6, '10 年 10% 中位數約 2.59 倍：' + r.med);
     ok(r.p10 < r.med && r.med < r.p90 && r.same && r.mono);
   });
+
+  section('資料健康度、期初交易、輸入正規化（第四輪）');
+  test('輸入正規化與大幅修改判斷', ()=>{
+    eq(run(`[cleanNum(0.1 + 0.2), cleanNum(0.30000000000000004), cleanNum(1e-8), cleanNum(1.23456789e-9), cleanNum(1234567.891234567, 'cost'), cleanNum(0.000123456789, 'cost'), cleanNum(33.333333, 'target'), cleanNum('x')]`),
+      [0.3, 0.3, 1e-8, 1.23457e-9, 1234567.8912, 0.00012345679, 33.33, 0]);
+    eq(run(`[isBigChange('qty', 1, 1.5), isBigChange('qty', 1, 1.51), isBigChange('qty', 1, 0.4), isBigChange('qty', 1, null), isBigChange('qty', undefined, 9), isBigChange('target', 50, 31), isBigChange('target', 50, 30)]`),
+      [false, true, true, true, false, false, true]);
+  });
+  test('健康度：缺均價、缺交易、零成本、目標合計', ()=>{
+    setPortfolio({id: 'p1', name: 'A', cryptos: ['bitcoin', 'ethereum', 'tether', 'solana'], holding: {bitcoin: 1, ethereum: 2}, cost: {bitcoin: 100}, target: {bitcoin: 50},
+      txs: [{date: '2024-01-01', coin: 'tether', type: 'in', qty: 5, price: 0}]});
+    const h = run(`dataHealth(portfolios, isTxCoin)`);
+    eq(h.items.map(x=>[x.key, x.coins || x.sum]), [['cost', ['ethereum']], ['tx', ['bitcoin', 'ethereum']], ['zero', ['tether']], ['target', 50]]);
+    eq([h.done, h.total, h.score], [2, 7, 28]);
+    setPortfolio({id: 'p1', name: 'A', cryptos: ['bitcoin'], holding: {}, cost: {}, target: {bitcoin: 100}, txs: [{date: '2024-01-01', coin: 'bitcoin', type: 'buy', qty: 1, price: 5}]});
+    eq(run(`[dataHealth(portfolios, isTxCoin).score, dataHealth(portfolios, isTxCoin).items.length]`), [100, 0]);
+    eq(run(`dataHealth([normalizePortfolio({id: 'e'})], isTxCoin).score`), null);
+  });
+  test('期初交易：只處理有填成本的手動持倉，建立與撤銷後資料一致', ()=>{
+    setPortfolio({id: 'p1', name: 'A', cryptos: ['bitcoin', 'ethereum', 'tether'], holding: {bitcoin: 0.5, ethereum: 2, tether: 10}, cost: {ethereum: 90}, target: {bitcoin: 100},
+      txs: [{date: '2024-05-01', coin: 'tether', type: 'buy', qty: 10, price: 32}]});
+    const before = run(`JSON.stringify([portfolios[0].holding, portfolios[0].cost, portfolios[0].txs])`);
+    const r = run(`(()=>{ const p = curPf(), t = openingTxs(p, {bitcoin: 1000, tether: 1}, '2024-01-01', 'b1', isTxCoin);
+      confirmOpening(p, {date: '2024-01-01', batch: 'b1', txs: t});
+      return [t.length, p.txs.length, p.holding.bitcoin, p.cost.bitcoin, p.holding.ethereum, p.target.bitcoin, loadJSON('pf_snapshots')[0].reason]; })()`);
+    eq(r, [1, 2, 0.5, 1000, 2, 100, '建立期初交易前']);
+    run(`var _c = globalThis.confirm; confirm = ()=>true; undoOpening(); confirm = _c;`);
+    eq(JSON.parse(run(`JSON.stringify([portfolios[0].holding, portfolios[0].cost, portfolios[0].txs])`)).map(x=>JSON.stringify(Object.entries(x).sort())), JSON.parse(before).map(x=>JSON.stringify(Object.entries(x).sort())));
+  });
+  test('復原刪除的交易：同日順序與之後的新增都保留', ()=>{
+    setPortfolio({id: 'p1', name: 'A', cryptos: ['bitcoin'], holding: {}, cost: {}, target: {}, txs: [
+      {id: 'a', date: '2024-01-01', coin: 'bitcoin', type: 'buy', qty: 1, price: 10}, {id: 'b', date: '2024-01-01', coin: 'bitcoin', type: 'sell', qty: 1, price: 20}]});
+    run(`(()=>{ const p = curPf(), orig = p.txs, rm = [orig[0]]; p.txs = orig.filter(t=>t.id !== 'a'); applyTxs(p);
+      p.txs.push(normalizeTx({id: 'c', date: '2024-02-01', coin: 'bitcoin', type: 'buy', qty: 2, price: 30})); restoreTxs(p, orig, rm); })()`);
+    eq(run(`[curPf().txs.map(t=>t.id), curPf().holding.bitcoin, txStatsOf(curPf()).bitcoin.oversell]`), [['a', 'b', 'c'], 2, false]);
+  });
+  test('自動備份週期、自動還原點不擠掉修改前的還原點', ()=>{
+    eq(run(`[autoBackupDue('daily', '2024-01-01', '2024-01-01'), autoBackupDue('daily', '2024-01-01', '2024-01-02'), autoBackupDue('weekly', '2024-01-01', '2024-01-07'), autoBackupDue('weekly', '2024-01-01', '2024-01-08'), autoBackupDue('off', null, '2024-01-08'), autoBackupDue('weekly', null, '2024-01-08')]`),
+      [false, true, false, true, false, true]);
+    run(`saveJSON('pf_snapshots', []); takeSnapshot('改之前', true); for(let i = 1; i <= 12; i++){ portfolios[0].holding.x = i; takeSnapshot('每日', false, true); }`);
+    eq(run(`[loadJSON('pf_snapshots').filter(x=>x.auto).length, loadJSON('pf_snapshots').filter(x=>!x.auto).map(x=>x.reason)]`), [7, ['改之前']]);
+  });
+  test('匯率內插：中間線性、兩端沿用、沒有資料用後備值', ()=>{
+    eq(run(`interpRates(['2024-01-01', '2024-01-02', '2024-01-03', '2024-01-06', '2024-01-09'], {'2024-01-02': 30, '2024-01-06': 32}, 1)`),
+      {'2024-01-01': 30, '2024-01-02': 30, '2024-01-03': 30.5, '2024-01-06': 32, '2024-01-09': 32});
+    eq(run(`interpRates(['2024-01-01'], {}, 31)`), {'2024-01-01': 31});
+  });
 };

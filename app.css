@@ -42,12 +42,12 @@ button { font-family: inherit; }
 #coin-picker .picker-title { font-size:14px; margin-bottom:6px; }
 .picker-item { display:block; width:100%; text-align:left; background: var(--card); color: var(--text); border:1px solid var(--line); border-radius:8px; padding:6px 10px; margin-bottom:5px; cursor:pointer; font-size:14px; }
 .picker-item:hover { border-color: var(--accent); }
-#autoupdate-hint { font-size:13px; color: var(--muted); text-align:right; margin-bottom:4px; }
-#autoupdate-toggle { background: var(--btn-soft); color: var(--accent); border:none; border-radius:6px; padding:3px 11px; font-size:13px; margin-left:6px; cursor:pointer; }
+#autoupdate-toggle { background: var(--btn-soft); color: var(--accent); border:none; border-radius:6px; padding:3px 11px; font-size:13px; cursor:pointer; }
 #autoupdate-toggle.active { background:#26a69a; color:#fff; }
-#refresh-btn { width:100%; background:#26a69a; color:#fff; border:none; border-radius:6px; padding:9px 0; font-size:16px; margin-bottom:8px; cursor:pointer; }
-#refresh-btn:hover { background:#147b74; }
-#price-status, #fx-status { font-size:13px; color: var(--muted); min-height:1em; }
+.status-strip { display:flex; flex-wrap:wrap; gap:4px 14px; align-items:center; font-size:13px; color: var(--muted); }
+.status-strip .btn { font-size:13px; padding:3px 10px; }
+#refresh-btn { margin-left:auto; }
+#sync-chip.warn { color: var(--warn); }
 #price-status.warn, #fx-status.warn { color: var(--warn); }
 .table-wrap { overflow-x:auto; }
 table { width:100%; border-collapse:collapse; margin-top:12px; font-size:14px; }
@@ -63,9 +63,33 @@ td input.narrow { width:52px; }
 .empty-row td { text-align:center; color: var(--muted); padding:18px; }
 .summary { margin-top:18px; font-size:17px; line-height:1.7; }
 .summary .sub { font-size:14px; color: var(--muted); }
-.pie-wrap { display:flex; flex-wrap:wrap; gap:24px; align-items:flex-start; margin-top:26px; }
-.pie-box { width:340px; min-width:220px; }
-.footnote { color: var(--muted); font-size:13px; margin-top:18px; }
+/* 首屏：KPI 卡＋圓餅圖＋資料健康度 */
+.kpi-grid { display:grid; grid-template-columns:repeat(4, 1fr); gap:10px; }
+.kpi { background: var(--soft); border:1px solid var(--soft-line); border-radius:12px; padding:10px 14px; min-width:0; }
+.kpi-label, .kpi-sub { font-size:13px; color: var(--muted); }
+.kpi-main { font-size:22px; font-weight:700; line-height:1.35; overflow-wrap:anywhere; font-variant-numeric: tabular-nums; }
+.kpi-main.up { color: var(--up); } .kpi-main.down { color: var(--down); } .kpi-main.warn { color: var(--warn); }
+.overview { display:grid; grid-template-columns:340px minmax(0, 1fr); gap:20px; align-items:start; margin-top:14px; }
+.pie-box { width:100%; max-width:340px; }
+.meter { height:6px; border-radius:3px; background: var(--line); overflow:hidden; margin:2px 0 6px; }
+.meter span { display:block; height:100%; background: var(--accent); }
+.health-list { list-style:none; margin:0; padding:0; }
+.health-list li { display:flex; justify-content:space-between; align-items:center; gap:10px; padding:7px 0; border-top:1px solid var(--soft-line); }
+.health-list .muted { font-size:13px; }
+.table-tools { display:flex; flex-wrap:wrap; gap:6px 10px; align-items:center; margin:24px 0 8px; }
+.table-tools h4 { margin:0; }
+#table-mode { font-size:13px; flex:1 1 200px; }
+#opening-panel { margin-top:14px; }
+.opening-table input[type="number"] { width:130px; }
+#settings-panel { margin:10px 0; }
+.sync-table { margin-top:0; }
+.sync-table th { color: var(--muted); border-bottom:1px solid var(--line-soft); font-weight:400; white-space:nowrap; vertical-align:top; padding-right:12px; }
+.sync-table td { white-space:normal; vertical-align:top; }
+.secret-wrap { display:inline-flex; gap:4px; align-items:center; max-width:100%; }
+.secret-wrap input { min-width:0; }
+.secret-btn { padding:3px 8px; font-size:12px; }
+#undo-toast { position:fixed; left:50%; bottom:18px; transform:translateX(-50%); z-index:30; display:flex; gap:10px; align-items:center; background: var(--card); color: var(--text);
+  border:1px solid var(--line); border-left:4px solid var(--accent); border-radius:10px; padding:10px 12px; box-shadow:0 4px 20px var(--shadow); font-size:14px; width:max-content; max-width:calc(100vw - 24px); }
 .section { margin-top:30px; }
 .section-box { background: var(--soft); border:1px solid var(--soft-line); border-radius:12px; padding:12px 14px; font-size:14px; }
 .section-box table { margin-top:6px; }
@@ -147,10 +171,18 @@ th.sortable:focus-visible, th .sortable:focus-visible { outline-offset:-2px; }
 .kv-grid div b.up { color: var(--up); } .kv-grid div b.down { color: var(--down); }
 @media (max-width:700px) {
   .sort-bar { display:flex; }
-  .top-bar { align-items:flex-start; }
+  .top-bar { flex-direction:column; align-items:stretch; gap:8px; margin-bottom:8px; }
+  .top-actions { justify-content:flex-start; }
+  .top-actions select { font-size:16px; }
+  .kpi-grid { grid-template-columns:repeat(2, 1fr); gap:8px; }
+  .kpi { padding:8px 10px; } .kpi-main { font-size:18px; }
+  .overview { grid-template-columns:minmax(0, 1fr); justify-items:center; }
+  .overview .pie-box { max-width:300px; }
+  #health-card { width:100%; }
+  .sync-table, .sync-table tbody, .sync-table tr, .sync-table th, .sync-table td { display:block; border:none !important; padding:1px 0; }
+  .sync-table tr { padding:6px 0; border-bottom:1px solid var(--line-soft) !important; }
   .container { margin:0; padding:12px; border-radius:0; }
   h2 { font-size:1.15rem; }
-  .pie-wrap { flex-direction:column; align-items:center; }
   .kline-block iframe { min-height:280px; }
   /* 手機版：資產表格改成一個幣種一張卡片 */
   #asset-table thead { display:none; }
@@ -173,6 +205,7 @@ th.sortable:focus-visible, th .sortable:focus-visible { outline-offset:-2px; }
   .tx-table td.tx-type-cell::before, .tx-table td.no-label::before { content:none; }
   .tx-table td.no-label { justify-content:flex-end; }
   /* 表單欄位放大、兩欄排列，按鈕好按 */
+  .alert-form label, .alert-form input, .alert-form select { max-width:100%; }
   .alert-form input, .alert-form select { font-size:16px; padding:6px 8px; } /* 16px：iOS 不會自動放大頁面 */
   #tx-form input, #tx-form select { flex:1 1 calc(50% - 6px); width:auto; min-width:0; }
   #tx-form #tx-note, #tx-form #tx-tag { flex-basis:100%; }
