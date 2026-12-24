@@ -6,7 +6,7 @@
 //     GET  /state ：網頁讀回 Worker 觸發過的提醒（需要密鑰）
 //     POST /run   ：立刻檢查一次（需要密鑰，測試用）
 //     POST /test  ：用 Worker 送一則測試推播（需要密鑰）
-//  3. 排程（cron，預設每 5 分鐘）：抓 CoinGecko 價格，檢查提醒、定期定額到期、每日摘要，送 Telegram／Discord
+//  3. 排程（cron，預設每 5 分鐘）：抓價格（CoinGecko，被限流時改用 DefiLlama），檢查提醒、定期定額到期、每日摘要，送 Telegram／Discord
 //
 // 綁定（wrangler.toml 或 Cloudflare 後台設定）
 //  CP_KV：KV 命名空間；CP_SECRET：密鑰（secret）；ALLOW_ORIGIN：允許的網頁來源，例如 https://你的帳號.github.io
@@ -211,6 +211,18 @@ export function sanitizeConfig(c){
     mask: !!c.mask, tz: Math.max(-720, Math.min(840, num(c.tz))), updatedAt: num(c.updatedAt)};
 }
 
+// DefiLlama（用 CoinGecko 的幣種 id 查）→ 同樣的格式；價格太舊或可信度太低的不採用
+const LLAMA_MAX_AGE = 2 * 60 * 60 * 1000;
+export function parseLlamaPrices(px, pct, twdRate, now){
+  const out = {};
+  for(const [k, p] of Object.entries((px && px.coins) || {})){
+    if(!k.startsWith('coingecko:') || !(p && p.price > 0) || !(now - p.timestamp * 1000 < LLAMA_MAX_AGE) || p.confidence < 0.5) continue;
+    const c = pct && pct.coins ? pct.coins[k] : null;
+    out[k.slice(10)] = {usd: p.price, twd: twdRate > 0 ? p.price * twdRate : null, chg24: typeof c === 'number' ? c : null};
+  }
+  return out;
+}
+
 /* ---------------- 網路 ---------------- */
 
 async function sendPush(push, text){
@@ -227,7 +239,37 @@ async function sendPush(push, text){
   }
   return res;
 }
-async function fetchPrices(ids){
+async function getJson(url, name){
+  const r = await fetch(url, {headers: {accept: 'application/json'}, signal: AbortSignal.timeout(15000)});
+  if(!r.ok) throw new Error(`${name} HTTP ${r.status}`);
+  return r.json();
+}
+async function fetchTwdRate(){
+  try{ const v = Number((await getJson('https://api.coinbase.com/v2/exchange-rates?currency=USD', '匯率')).data.rates.TWD); if(v > 0) return v; }catch(e){}
+  const v = Number((await getJson('https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.min.json', '匯率')).usd.twd);
+  if(!(v > 0)) throw new Error('匯率格式不符');
+  return v;
+}
+async function fetchLlama(ids, now){
+  const out = {}, rate = await fetchTwdRate();
+  for(let i = 0; i < ids.length; i += 100){
+    const q = ids.slice(i, i + 100).map(id=>'coingecko:' + encodeURIComponent(id)).join(',');
+    const [px, pct] = await Promise.all([getJson('https://coins.llama.fi/prices/current/' + q, 'DefiLlama'),
+      getJson(`https://coins.llama.fi/percentage/${q}?period=24h`, 'DefiLlama').catch(()=>null)]); // 沒有漲跌幅時價格照用
+    Object.assign(out, parseLlamaPrices(px, pct, rate, now));
+  }
+  if(ids.length && !Object.keys(out).length) throw new Error('DefiLlama 沒有價格');
+  return out;
+}
+// CoinGecko 常擋 Cloudflare 的共用 IP（HTTP 429），失敗時整批改用 DefiLlama，不混用兩邊的價格
+async function fetchPrices(ids, now){
+  try{ return {prices: await fetchCg(ids), src: 'CoinGecko'}; }
+  catch(e){
+    try{ return {prices: await fetchLlama(ids, now), src: 'DefiLlama'}; }
+    catch(e2){ throw new Error(`${e.message}；備用來源：${e2.message}`); }
+  }
+}
+async function fetchCg(ids){
   const out = {};
   for(let i = 0; i < ids.length; i += 200){
     const url = `https://api.coingecko.com/api/v3/simple/price?ids=${encodeURIComponent(ids.slice(i, i + 200).join(','))}&vs_currencies=usd,twd&include_24hr_change=true`;
@@ -241,8 +283,8 @@ export async function runCheck(env, now = Date.now()){
   const cfg = await env.CP_KV.get('config', 'json');
   if(!cfg) return {skipped: '還沒有設定'};
   const old = (await env.CP_KV.get('state', 'json')) || {};
-  let prices = {}, error = '';
-  try{ prices = await fetchPrices(priceIds(cfg)); }catch(e){ error = e.message; }
+  let prices = {}, src = '', error = '';
+  try{ ({prices, src} = await fetchPrices(priceIds(cfg), now)); }catch(e){ error = e.message; }
   const {messages, state} = error ? {messages: [], state: JSON.parse(JSON.stringify(old))} : evaluate(cfg, prices, old, now);
   for(const m of messages) await sendPush(cfg.push || {}, m);
   state.lastError = error || '';
@@ -251,7 +293,7 @@ export async function runCheck(env, now = Date.now()){
     state.lastRun = now;
     await env.CP_KV.put('state', JSON.stringify(state));
   }
-  return {sent: messages.length, error, priced: Object.keys(prices).length};
+  return {sent: messages.length, error, src, priced: Object.keys(prices).length, wanted: priceIds(cfg).length};
 }
 
 /* ---------------- HTTP ---------------- */

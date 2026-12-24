@@ -465,8 +465,26 @@ module.exports = ({test, section, run, eq, near, ok, setPortfolio})=>{
       await w.runCheck(env, T0 + 300e3);
       eq(kv.get('state'), before, '沒有變化時不寫 KV');
       globalThis.fetch = async ()=>new Response('x', {status: 429});
-      eq((await w.runCheck(env, T0 + 600e3)).error, 'CoinGecko HTTP 429');
-      eq(JSON.parse(kv.get('state')).lastError, 'CoinGecko HTTP 429');
+      const both = 'CoinGecko HTTP 429；備用來源：匯率 HTTP 429';
+      eq((await w.runCheck(env, T0 + 600e3)).error, both);
+      eq(JSON.parse(kv.get('state')).lastError, both);
+      // CoinGecko 被限流時改用 DefiLlama：台幣照匯率換算，太舊的價格不採用，漲跌幅查不到仍可用
+      const now = T0 + 900e3, ts = now / 1000; let fxDown = false;
+      globalThis.fetch = async url=>{
+        url = String(url);
+        if(url.includes('api.coingecko')) return new Response('x', {status: 429});
+        if(url.includes('coinbase')) return fxDown ? new Response('x', {status: 500}) : new Response('{"data":{"rates":{"TWD":"32"}}}');
+        if(url.includes('jsdelivr')) return new Response('{"usd":{"twd":33}}');
+        if(url.includes('/percentage/')) return fxDown ? new Response('x', {status: 500}) : new Response('{"coins":{"coingecko:bitcoin":2.5}}');
+        if(url.includes('llama')) return new Response(JSON.stringify({coins: {'coingecko:bitcoin': {price: 100, timestamp: ts, confidence: 0.99}, 'coingecko:ethereum': {price: 5, timestamp: ts - 86400, confidence: 0.99}}}));
+        sent.push([url]); return new Response('{"ok":true}');
+      };
+      const alt = await w.runCheck(env, now);
+      eq([alt.src, alt.priced, alt.wanted, alt.error], ['DefiLlama', 1, 2, '']);
+      eq(JSON.parse(kv.get('state')).lastError, '', '備用來源成功就清掉錯誤');
+      eq(w.parseLlamaPrices({coins: {'coingecko:bitcoin': {price: 100, timestamp: ts, confidence: 0.99}}}, {coins: {'coingecko:bitcoin': 2.5}}, 32, now), {bitcoin: {usd: 100, twd: 3200, chg24: 2.5}});
+      fxDown = true;
+      eq((await w.runCheck(env, now)).src, 'DefiLlama', '匯率與漲跌幅各自有後備');
     }finally{ globalThis.fetch = realFetch; }
   });
   section('還原點、金鑰加密與其他（第三輪）');

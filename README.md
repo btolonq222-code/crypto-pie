@@ -248,7 +248,7 @@ export default {
 
 ### 背景提醒：Cloudflare Worker
 
-想在網頁關掉時也收到提醒、定期定額到期和每日摘要，可以免費部署專案裡的 Worker（[worker/crypto-pie-worker.mjs](worker/crypto-pie-worker.mjs)）。它每 5 分鐘向 CoinGecko 查一次價格，條件達成就傳到你的 Telegram／Discord；同一個 Worker 也是 Binance 的代理伺服器。
+想在網頁關掉時也收到提醒、定期定額到期和每日摘要，可以免費部署專案裡的 Worker（[worker/crypto-pie-worker.mjs](worker/crypto-pie-worker.mjs)）。它每 5 分鐘向 CoinGecko 查一次價格（CoinGecko 常擋 Cloudflare 的查詢，這時自動改用 DefiLlama 的價格和 Coinbase 的台幣匯率），條件達成就傳到你的 Telegram／Discord；同一個 Worker 也是 Binance 的代理伺服器。
 
 1. 註冊 Cloudflare 帳號，安裝 Node.js，在 `worker` 資料夾執行 `npx wrangler login`。
 2. `npx wrangler kv namespace create CP_KV`，把印出的 id 填進 `worker/wrangler.toml` 的 `id`。
