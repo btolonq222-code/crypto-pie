@@ -295,6 +295,7 @@ function checkDcaDue(){
     });
     $('alert-banner').appendChild(item);
     if('Notification' in window && Notification.permission === 'granted'){ try{ new Notification('定期定額提醒', {body: msg}); }catch(e){} }
+    logEvent('dca', msg, {mask: msg.replace(/NT\$ [\d,.]+/g, 'NT$ ' + MASK)});
     pushRemote(msg);
   }
   if(changed) saveJSON('dca_notified', dcaNotified);
@@ -339,18 +340,20 @@ async function sendPush(text, c = pushCfg, verify = false){
     if(verify){
       try{ const r = await fetch(url, {method: 'POST', body: body()}); const j = await r.json().catch(()=>({})); res.push(['Telegram', !!j.ok, j.ok ? '已送出' : (j.description || `HTTP ${r.status}`)]); }
       catch(e){ await fetch(url, {method: 'POST', mode: 'no-cors', body: body()}).catch(()=>{}); res.push(['Telegram', null, '已送出，但瀏覽器無法確認結果，請看看有沒有收到']); }
-    }else fetch(url, {method: 'POST', mode: 'no-cors', body: body()}).catch(e=>console.warn('Telegram 推播失敗', e));
+    }else fetch(url, {method: 'POST', mode: 'no-cors', body: body()}).then(()=>notePush('Telegram', null), e=>notePush('Telegram', false, e.message));
   }
   if(c.dcHook){
     const body = () => { const fd = new FormData(); fd.append('content', text.slice(0, 1900)); return fd; };
     if(verify){
       try{ const r = await fetch(c.dcHook, {method: 'POST', body: body()}); res.push(['Discord', r.ok, r.ok ? '已送出' : `HTTP ${r.status}`]); }
       catch(e){ await fetch(c.dcHook, {method: 'POST', mode: 'no-cors', body: body()}).catch(()=>{}); res.push(['Discord', null, '已送出，但瀏覽器無法確認結果，請看看有沒有收到']); }
-    }else fetch(c.dcHook, {method: 'POST', mode: 'no-cors', body: body()}).catch(e=>console.warn('Discord 推播失敗', e));
+    }else fetch(c.dcHook, {method: 'POST', mode: 'no-cors', body: body()}).then(()=>notePush('Discord', null), e=>notePush('Discord', false, e.message));
   }
+  for(const [ch, ok, msg] of res) notePush(ch, ok, ok === false ? msg : '');
   return res;
 }
-function pushRemote(text){ if(pushCfg.alerts !== false && pushReady() && !workerPushing()) sendPush('🔔 ' + text); } // Worker 啟用時由它推播
+// Worker 啟用時由它推播；force：Worker 不支援的提醒（舊版 Worker）仍由網頁推播
+function pushRemote(text, force = false){ if(pushCfg.alerts !== false && pushReady() && (force || !workerPushing())) sendPush('🔔 ' + text); }
 async function testPush(){
   const c = readPushForm(), err = pushCfgError(c);
   if(err){ $('push-status').textContent = '⚠ ' + err; return; }
@@ -373,6 +376,7 @@ function pushDailySummary(){
   if(t.costComplete && t.cost > 0) lines.push(`未實現損益：${fmtSigned(t.twd - t.cost, 0)} TWD（${fmtPct((t.twd - t.cost) / t.cost * 100)}）`);
   lines.push('前幾大：' + top.map(x=>`${coinSymbol(x.id)} ${(t.twd > 0 ? x.v / t.twd * 100 : 0).toFixed(1)}%`).join('、'));
   localStorage.setItem('push_daily_last', today);
+  logEvent('push', '已送出每日資產摘要');
   sendPush(lines.join('\n'));
 }
 
@@ -403,7 +407,7 @@ function buildWorkerConfig(){
   return {
     alerts: priceAlerts.map(a=>({id: a.id, kind: a.kind, coin: a.coin || null, pf: a.pf || null, op: a.op, cur: a.cur, value: a.value, armedAt: a.armedAt || 0, desc: alertDesc(a)})),
     pfs, holdings, symbols: Object.fromEntries([...ids].map(id=>[id, coinSymbol(id)])),
-    cost: {total: Math.round(t.cost), complete: t.costComplete},
+    cost: {total: Math.round(t.cost), complete: t.costComplete}, stables: Object.keys(holdings).filter(id=>catOf(id) === 'stable'),
     dca: dcaPlans.filter(x=>portfolios.some(p=>p.id === x.pfId)).map(x=>{
       const pf = portfolios.find(p=>p.id === x.pfId);
       return {id: x.id, coin: x.coin, amount: x.amount, day: x.day, start: x.start, lastDone: x.lastDone, active: x.active,
@@ -425,12 +429,12 @@ async function workerPush(force = false){
     cfg.updatedAt = Date.now();
     const r = await workerCall('/config', cfg);
     localStorage.setItem('worker_cfg_hash', hash);
-    workerCfg.ok = true; workerCfg.lastPush = Date.now(); workerCfg.err = '';
+    workerCfg.ok = true; workerCfg.lastPush = Date.now(); workerCfg.err = ''; workerCfg.v = Number(r.v) || 1; // v2 起支援穩定幣占比提醒
     renderWorkerStatus(`已同步：${r.alerts} 個提醒、${r.coins} 個幣種（${fmtTime(Date.now())}）`);
   }catch(e){
     workerCfg.ok = false; workerCfg.err = e.message;
     renderWorkerStatus('⚠ 同步到 Worker 失敗：' + e.message + '（網頁會改回自己推播）');
-  }finally{ workerBusy = false; saveWorkerState(); }
+  }finally{ workerBusy = false; saveWorkerState(); renderSyncOverview(); }
 }
 function scheduleWorkerSync(){
   if(!workerOn()) return;
@@ -441,8 +445,8 @@ function scheduleWorkerSync(){
 async function workerPull(){
   if(!workerOn()) return;
   let st;
-  try{ st = await workerCall('/state'); }catch(e){ renderWorkerStatus('⚠ 讀取 Worker 狀態失敗：' + e.message); return; }
-  workerCfg.lastPull = Date.now(); workerCfg.lastRun = st.lastRun || 0; workerCfg.lastError = st.lastError || '';
+  try{ st = await workerCall('/state'); }catch(e){ renderWorkerStatus('⚠ 讀取 Worker 狀態失敗：' + e.message); workerCfg.pullErr = e.message; saveWorkerState(); renderSyncOverview(); return; }
+  workerCfg.lastPull = Date.now(); workerCfg.pullErr = ''; workerCfg.lastRun = st.lastRun || 0; workerCfg.lastError = st.lastError || '';
   saveWorkerState();
   let changed = false;
   for(const [id, f] of Object.entries(st.fired || {})){
@@ -453,10 +457,11 @@ async function workerPull(){
     a.active = false; a.triggeredAt = f.at; a.hitValue = f.value;
     if(f.hitCoin) a.hitCoin = f.hitCoin;
     changed = true;
-    notifyAlert(a, f.value);
+    notifyAlert(a, f.value, 'Worker', f.at);
   }
   if(changed){ savePriceAlerts(); renderAlerts(); }
   renderWorkerStatus();
+  renderSyncOverview();
 }
 function workerTick(){
   if(!workerOn()) return;

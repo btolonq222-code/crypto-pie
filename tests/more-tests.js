@@ -643,4 +643,113 @@ module.exports = ({test, section, run, eq, near, ok, setPortfolio})=>{
       {'2024-01-01': 30, '2024-01-02': 30, '2024-01-03': 30.5, '2024-01-06': 32, '2024-01-09': 32});
     eq(run(`interpRates(['2024-01-01'], {}, 31)`), {'2024-01-01': 31});
   });
+
+  section('分類、再平衡計畫、資金進出事件、貢獻度（第二批）');
+  test('分類：預設、自訂與加總', ()=>{
+    eq(run(`['bitcoin', 'tether', 'pepe', 'weth'].map(x=>coinCategory(x))`), ['major', 'stable', 'alt', 'major']);
+    eq(run(`[coinCategory('pepe', {pepe: 'major'}), coinCategory('pepe', {pepe: 'x'}), coinCategory('pepe', {pepe: 'constructor'})]`), ['major', 'alt', 'alt']);
+    const g = run(`groupByCategory([{id: 'bitcoin', vTWD: 50, pct: 50, target: 40}, {id: 'pepe', vTWD: 30, pct: 30, target: null}, {id: 'ethereum', vTWD: 20, pct: 20, target: 30}, {id: 'tether', vTWD: 0, pct: 0, target: 30}]).map(x=>[x.cat, x.vTWD, x.pct, x.target])`);
+    eq(g, [['major', 70, 70, 70], ['stable', 0, 0, 30], ['alt', 30, 30, null]]);
+  });
+  const PR = `[{id: 'bitcoin', vTWD: 60000, twd: 100, target: 50}, {id: 'ethereum', vTWD: 23000, twd: 10, target: 30}, {id: 'tether', vTWD: 17000, twd: 1, target: 20}]`;
+  test('再平衡：門檻、最小金額、略過穩定幣', ()=>{
+    const p = c => run(`(()=>{ const p = rebalancePlan(${PR}, 100000, Object.assign({isStable: id=>id === 'tether'}, ${JSON.stringify(c)})); return [p.items.map(x=>x.act + (x.why ? ':' + x.why : '')), p.buy, p.sell, p.net]; })()`);
+    eq(p({th: 5, min: 0}), [['sell', 'buy', 'hold:th'], 7000, 10000, -3000]);
+    eq(p({th: 10, min: 0}), [['sell', 'hold:th', 'hold:th'], 0, 10000, -10000], '剛好等於門檻要列入');
+    eq(p({th: 0, min: 5000}), [['sell', 'buy', 'hold:min'], 7000, 10000, -3000]);
+    eq(p({th: 0, min: 0, skipStable: true}), [['sell', 'buy', 'hold:stable'], 7000, 10000, -3000]);
+    eq(p({th: 0, min: 0}), [['sell', 'buy', 'buy'], 10000, 10000, 0], '全部調整時買賣金額相等');
+    eq(run(`rebalancePlan([{id: 'a', vTWD: 0, twd: 0, target: 100}], 1, {th: 5, min: 0, isStable: ()=>false}).items[0].why`), 'price');
+  });
+  test('再投入與目標的預設值', ()=>{
+    eq(run(`[defaultContribution(1234, 5000, 1e6), defaultContribution(0, 5000, 1e6), defaultContribution(0, 0, 1234567), defaultContribution(0, 0, 3000), defaultContribution(0, 0, 0)]`),
+      [{amount: 1234, src: 'last'}, {amount: 5000, src: 'dca'}, {amount: 62000, src: 'pct'}, {amount: 1000, src: 'pct'}, null]);
+    eq(run(`[0, 400000, 500000, 1234567, 6000000].map(defaultGoalTarget)`), [1000000, 1000000, 1000000, 5000000, 20000000]);
+    eq(run(`[normalizeRebal({th: '', min: 'x', skipStable: 1}), normalizeRebal({th: 0, min: 0}), normalizeRebal(null)]`),
+      [{th: 5, min: 500, skipStable: true, contrib: 0}, {th: 0, min: 0, skipStable: false, contrib: 0}, {th: 5, min: 500, skipStable: false, contrib: 0}]);
+  });
+  test('持倉比對：只記手動變化，交易造成的不算', ()=>{
+    const d = (a, b) => run(`diffHoldings(${JSON.stringify(a)}, ${JSON.stringify(b)}, ()=>10).map(x=>[x.pf, x.id, x.dq, x.twd])`);
+    eq(d({p: {a: [1, 0], b: [2, 0]}}, {p: {a: [3, 0], b: [2, 0], c: [1, 0]}}), [['p', 'a', 2, 20], ['p', 'c', 1, 10]]);
+    eq(d({p: {a: [1, 0]}}, {}), [['p', 'a', -1, -10]], '移除幣種或投資組合');
+    eq(d({p: {a: [1, 0]}}, {p: {a: [5, 1]}}), [], '改由交易紀錄計算');
+    eq(d({p: {a: [5, 1]}}, {p: {a: [0, 1]}}), [], '交易賣光');
+    eq(d({p: {a: [5, 1]}}, {p: {a: [4, 0]}}), [['p', 'a', -1, -10]], '撤銷交易後變回手動');
+    setPortfolio({id: 'p1', name: 'A', cryptos: ['bitcoin'], holding: {}, cost: {}, target: {}, txs: [{date: '2024-01-01', coin: 'bitcoin', type: 'buy', qty: 1, price: 5}, {date: '2024-01-02', coin: 'bitcoin', type: 'sell', qty: 1, price: 5}]});
+    eq(run(`holdingBase(portfolios, isTxCoin)`), {p1: {bitcoin: [0, 1]}});
+  });
+  test('事件合併、抵銷、還原當時數量', ()=>{
+    const r = run(`(()=>{ const c = (id, dq)=>({pf: 'p', id, dq, twd: dq * 10}); let l = addFlowEvent([], {id: '1', date: '2024-01-05', at: 1, kind: 'sync', coins: [c('a', 2)]});
+      l = addFlowEvent(l, {id: '2', date: '2024-01-05', at: 2, kind: 'sync', coins: [c('a', 1), c('b', 4)]}); l = addFlowEvent(l, {id: '3', date: '2024-01-03', at: 3, kind: 'edit', coins: [c('a', -1)]});
+      const back = addFlowEvent(l, {id: '4', date: '2024-01-03', at: 4, kind: 'edit', coins: [c('a', 1)]});
+      return [l.map(e=>[e.id, e.date, e.twd, e.coins.length]), back.length, ['2024-01-02', '2024-01-03', '2024-01-04', '2024-01-05'].map(d=>manualQtyAt(l, 'p', 'a', 5, d)), mergeFlowEvents(l, l).length]; })()`);
+    eq(r, [[['3', '2024-01-03', -10, 1], ['1', '2024-01-05', 70, 2]], 1, [3, 2, 2, 5], 2]);
+    eq(run(`normalizeFlowEvents([null, {id: 1}, {id: 'x', date: '2024-01-01', kind: 'bad', twd: 1}, {id: 'y', date: '2024-01-01', kind: 'edit', twd: 3}])`), [{id: 'y', date: '2024-01-01', at: 0, kind: 'edit', twd: 3, coins: []}]);
+  });
+  test('疑似改寫：和 BTC 對不上的跳動才列，記成事件後報酬不再跳階', ()=>{
+    const pts = [['2024-01-01', 100, 10], ['2024-01-02', 101, 10.1], ['2024-01-03', 202, 10.1], ['2024-01-04', 141.4, 7.07], ['2024-01-05', 141.4, 9]].map(([date, v, btc])=>({date, v, btc, fx: 1}));
+    const j = run(`detectJumps(${JSON.stringify(pts)}, new Map())`);
+    eq(j.map(x=>x.date), ['2024-01-03'], '1/4 和 BTC 一起跌、1/5 持平都不算');
+    near(j[0].est, 101);
+    eq(run(`detectJumps(${JSON.stringify(pts)}, new Map([['2024-01-03', 101]])).length`), 0);
+    near(run(`twrIndex(${JSON.stringify(pts)}, new Map([['2024-01-03', 101]]), true).idx[2]`), 1.01);
+  });
+  test('記錄歷史時自動把手動改數量記成事件，並從報酬扣除', ()=>{
+    setPortfolio({id: 'p1', name: 'A', cryptos: ['bitcoin'], holding: {bitcoin: 1}, cost: {}, target: {}, txs: []});
+    const r = run(`(()=>{ localStorage.removeItem('manual_base'); setFlowEvents([]); lastPrices = {bitcoin: {usd: 100, twd: 3000}}; savePortfolios();
+      saveJSON('asset_history', [{date: addDays(localDateStr(), -1), value: 100, twd: 3000}]);
+      recordFlowEvents(); const first = flowEvents.length;
+      portfolios[0].holding.bitcoin = 3; const stale = (recordFlowEvents(), flowEvents.length); // 還沒存檔（和儲存內容不同）：不處理
+      savePortfolios(); markFlowCause('sync', 'p1', 'bitcoin'); recordFlowEvents(); recordFlowEvents();
+      const tw = twrIndex([{date: addDays(localDateStr(), -1), v: 3000, fx: 30}, {date: localDateStr(), v: 9000, fx: 30}], dailyNetInflows(), true);
+      const out = [first, stale, flowEvents.map(e=>[e.kind, e.twd, e.coins[0].dq]), tw.idx[1], 'flow_events' in snapshotData(), buildBackup().flow_events.length];
+      setFlowEvents([]); return out; })()`);
+    eq(r, [0, 0, [['sync', 6000, 2]], 1, false, 1]);
+  });
+  test('幣種貢獻度：扣除買賣金額，加總等於整體損益', ()=>{
+    const r = run(`coinContribution([{id: 'a', q0: 1, q1: 2, p0: 100, p1: 150, flows: [['2024-01-01', 999], ['2024-01-06', 120]]}, {id: 'b', q0: 10, q1: 0, p0: 10, p1: 0, flows: [['2024-01-11', -90]]}, {id: 'c', q0: 1, q1: 1, p0: 0, p1: 5, flows: []}], '2024-01-01', '2024-01-11')`);
+    eq(r.rows.map(x=>[x.id, x.gain]), [['a', 80], ['b', -10], ['c', null]]);
+    near(r.base, 100 + 120 * 0.5 + 100); near(r.total, 70); near(r.rows[0].pct + r.rows[1].pct, r.pct, 1e-9);
+    eq(run(`txQtyAt([{coin: 'a', date: '2024-01-01', type: 'buy', qty: 2, price: 1, fee: 0}, {coin: 'a', date: '2024-01-05', type: 'sell', qty: 0.5, price: 1, fee: 0}], 'a', '2024-01-04')`), 2);
+  });
+  test('還原點與匯入：事件、情境、設定的處理；舊備份相容', ()=>{
+    setPortfolio({id: 'p1', name: 'A', cryptos: ['bitcoin'], holding: {bitcoin: 1}, cost: {}, target: {}, txs: []});
+    run(`setFlowEvents(normalizeFlowEvents([{id: 'e', date: '2024-01-01', at: 1, kind: 'edit', twd: 5}])); scenarios = normalizeScenarios([{id: 's', kind: 'goal', name: 'x', params: {}, out: {}}]); rebalCfg = normalizeRebal({th: 3});`);
+    const b = run(`JSON.parse(JSON.stringify(buildBackup()))`);
+    eq([b.flow_events.length, b.scenarios.length, b.settings.rebal.th], [1, 1, 3]);
+    run(`setFlowEvents([]); scenarios = []; rebalCfg = normalizeRebal(null); applyBackupData(${JSON.stringify(b)})`);
+    eq(run(`[flowEvents.length, scenarios.length, rebalCfg.th]`), [1, 1, 3]);
+    delete b.flow_events; delete b.scenarios; delete b.settings.rebal; delete b.settings.coin_cats; // 第一批以前的備份
+    run(`applyBackupData(${JSON.stringify(b)}, {mergeHistory: true})`);
+    eq(run(`[flowEvents.length, scenarios.length, rebalCfg.th, portfolios[0].holding.bitcoin]`), [1, 1, 3, 1], '舊格式沒有的欄位保留現在的值');
+    run(`setFlowEvents([]); scenarios = []; rebalCfg = normalizeRebal(null)`);
+    eq(run(`[normalizeScenarios('x'), normalizeScenarios([{id: 1, kind: 'bt', params: {}, out: {}}]), normalizeScenarios(Array.from({length: 20}, (_, i)=>({id: i + 1, kind: 'goal', params: {}, out: {}}))).length]`), [[], [], 8]);
+  });
+  test('提醒範本：均價門檻跟著成本更新、穩定幣占比', ()=>{
+    setPortfolio({id: 'p1', name: 'A', cryptos: ['bitcoin', 'tether'], holding: {bitcoin: 1, tether: 100}, cost: {bitcoin: 1000}, target: {}, txs: []});
+    const r = run(`(()=>{ lastPrices = {bitcoin: {usd: 40, twd: 1200, ts: Date.now()}, tether: {usd: 1, twd: 3, ts: Date.now()}}; pushCfg = Object.assign({}, pushCfg, {tgToken: '', dcHook: ''});
+      priceAlerts = [{id: 'c', kind: 'coin', tpl: 'cost', buf: 10, coin: 'bitcoin', op: 'below', cur: 'TWD', value: 1, active: true}, {id: 's', kind: 'stable', op: 'below', cur: '%', value: 15, active: true}];
+      checkAlerts(lastPrices, true); const a = priceAlerts.map(x=>[x.active, x.value]), share = stableShareNow();
+      portfolios[0].cost.bitcoin = 2000; portfolios[0].holding.tether = 1; checkAlerts(lastPrices, true);
+      const out = [a, share, priceAlerts.map(x=>[x.active, x.value]), triggerLog.length >= 2, stableShareNow({bitcoin: 1})]; priceAlerts = []; return out; })()`);
+    eq(r, [[[true, 900], [true, 15]], 20, [[false, 1800], [false, 15]], true, null]);
+  });
+  test('套用餘額：先比對差異，來源不完整時變少的幣不預選；確認才寫入，可復原', ()=>{
+    setPortfolio({id: 'p1', name: 'A', cryptos: ['bitcoin', 'ethereum'], holding: {bitcoin: 2, ethereum: 1}, cost: {}, target: {}, txs: []});
+    const r = run(`(()=>{ const _a = globalThis.alert; globalThis.alert = ()=>{}; lastPrices = {bitcoin: {usd: 100, twd: 3000}, ethereum: {usd: 10, twd: 300}}; wallets = [{id: 'w1', chain: 'btc', addr: 'x', pfId: 'p1'}, {id: 'w2', chain: 'eth', addr: '0x1', pfId: 'p1'}]; exchKeys = [];
+      acctBal = {w1: {ts: 2, ids: {bitcoin: 0.5, ethereum: 5}}, w2: {err: 'x', errTs: 3}};
+      const d = accountDiffs(null, null).map(x=>[x.coin, x.from, x.to, x.on]), before = JSON.stringify(portfolios[0].holding);
+      openAcctPreview(null, null); const same = JSON.stringify(portfolios[0].holding) === before;
+      const n = confirmAcctPreview(), h1 = Object.assign({}, portfolios[0].holding), snap = loadJSON('pf_snapshots')[0].reason;
+      undoLast(); const h2 = Object.assign({}, portfolios[0].holding);
+      openAcctPreview(null, null); portfolios[0].holding.ethereum = 7; const n2 = confirmAcctPreview(); // 預覽期間被改過
+      const out = [d, same, n, h1, snap, h2, n2, portfolios[0].holding.ethereum]; wallets = []; acctBal = {}; acctPlan = null; undoStack = []; globalThis.alert = _a; return out; })()`);
+    eq(r, [[['bitcoin', 2, 0.5, false], ['ethereum', 1, 5, true]], true, 1, {bitcoin: 2, ethereum: 5}, '套用帳戶餘額前', {bitcoin: 2, ethereum: 1}, 0, 7]);
+  });
+  test('Worker：穩定幣占比提醒；設定保留穩定幣清單', async ()=>{
+    const w = await import('../worker/crypto-pie-worker.mjs'), now = Date.now();
+    const cfg = w.sanitizeConfig({alerts: [{id: 's', kind: 'stable', op: 'below', cur: '%', value: 10, desc: '穩定幣'}], holdings: {bitcoin: 1, tether: 5}, stables: ['tether']});
+    const px = t => ({bitcoin: {usd: 95, twd: 95}, tether: {usd: t, twd: t}});
+    eq([cfg.stables, w.evaluate(cfg, px(1), {}, now).messages.length, w.evaluate(cfg, px(5), {}, now).messages.length, w.evaluate(cfg, {bitcoin: {usd: 1, twd: 1}}, {}, now).messages.length, w.WORKER_VER], [['tether'], 1, 0, 0, 2]);
+  });
 };

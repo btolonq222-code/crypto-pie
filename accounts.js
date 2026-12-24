@@ -446,7 +446,8 @@ async function refreshAccounts(manual){
     }
     try{ saveJSON('acct_balances', acctBal); }catch(e){}
     st.textContent = `${errs ? `⚠ 有 ${errs} 個來源查詢失敗。` : ''}已更新（${fmtTime(Date.now())}）${exchLocked ? '；交易所金鑰已鎖定，沒有查詢交易所' : ''}`;
-    if(acctAuto) applyAccountBalances(null, null, true);
+    if(acctPlan) openAcctPreview(null, null); // 預覽開著：換成最新的數量
+    else if(!manual || acctAuto) noticeAcctDiffs();
   }finally{
     acctBusy = false;
     btn.disabled = false;
@@ -474,28 +475,125 @@ function acctRows(p, m){
   }).filter(r=>r.inPf || r.value === null || r.value >= ACCT_DUST_TWD).sort((a, b)=>(b.value || 0) - (a.value || 0));
 }
 const sameQty = (a, b) => Math.abs(a - b) <= Math.max(Math.abs(a), Math.abs(b)) * 1e-8 + 1e-12;
-// 把查到的數量套用到沒有交易紀錄的幣（有交易紀錄的請用對帳）；pfId/coin 為 null 時套用全部
-function applyAccountBalances(pfId, coin, auto = false){
-  if(!auto && !coin) takeSnapshot('套用帳戶餘額前');
-  const tot = accountTotals();
-  let n = 0, added = false;
+/* ---------- 套用餘額：先預覽差異，確認後才寫入 ---------- */
+let acctPlan = null; // {items: [{pfId, coin, from, to, on, srcs}]}
+// 這個投資組合有沒有來源還沒查到或這次查詢失敗（數量可能偏低）
+function acctGaps(pfId){
+  return [...wallets, ...exchSources()].filter(s=>{
+    const p = acctPfOf(s), b = acctBal[s.id];
+    return p && p.id === pfId && (!b || !b.ids || b.warn || (b.err && (!b.ts || b.errTs > b.ts)));
+  }).length;
+}
+// 和目前持有不同、可以直接改的幣（有交易紀錄的請用對帳）；pfId/coin 為 null 時列出全部
+function accountDiffs(pfId, coin){
+  const tot = accountTotals(), out = [];
   for(const p of portfolios){
     if(pfId && p.id !== pfId) continue;
+    const gap = acctGaps(p.id) > 0;
     for(const r of acctRows(p, tot[p.id] || {})){
-      if((coin && r.id !== coin) || r.tx || sameQty(r.qty, r.cur)) continue;
-      if(!r.inPf){ if(!(r.qty > 0)) continue; p.cryptos.push(r.id); added = true; }
-      if(r.qty > 0) p.holding[r.id] = r.qty; else delete p.holding[r.id];
-      n++;
+      if((coin && r.id !== coin) || r.tx || sameQty(r.qty, r.cur) || (!r.inPf && !(r.qty > 0))) continue;
+      // 有來源沒查到時，變少的幣預設不勾，避免把漏查的當成賣掉
+      out.push({pfId: p.id, coin: r.id, from: r.cur, to: r.qty, inPf: r.inPf, srcs: r.srcs, gap: gap && r.qty < r.cur, on: !(gap && r.qty < r.cur)});
     }
   }
-  if(!n) return 0;
+  return out;
+}
+function openAcctPreview(pfId, coin){
+  const items = accountDiffs(pfId, coin);
+  acctPlan = items.length ? {items} : null;
+  renderAcctPreview();
+  if(acctPlan) $('acct-preview').scrollIntoView({block: 'nearest'});
+  else $('acct-status').textContent = '查到的數量和目前持有一致，沒有需要套用的變更。';
+}
+function closeAcctPreview(){ acctPlan = null; renderAcctPreview(); }
+function renderAcctPreview(){
+  const box = $('acct-preview');
+  if(acctPlan) acctPlan.items = acctPlan.items.filter(x=>portfolios.some(p=>p.id === x.pfId));
+  if(!acctPlan || !acctPlan.items.length){ acctPlan = null; box.hidden = true; box.innerHTML = ''; return; }
+  const l = acctPlan.items, on = l.filter(x=>x.on), val = x => (x.to - x.from) * priceOf(lastPrices, x.coin).twd, multi = portfolios.length > 1;
+  const pfs = [...new Set(l.map(x=>x.pfId))].filter(id=>acctGaps(id));
+  box.hidden = false;
+  box.innerHTML = `<div class="hist-head"><b>套用前確認：這些幣的持有數量會改變</b><button class="btn soft" data-prev="close">取消</button></div>
+    ${pfs.length ? '<div class="warn" style="font-size:13px;">⚠ 有錢包或交易所這次沒有查到，合計可能偏低；數量變少的幣預設不勾選，請確認後再套用。</div>' : ''}
+    <div class="table-wrap"><table><thead><tr><th>套用</th><th>幣種</th><th>目前持有</th><th>改成</th><th>變化</th><th>約值 (TWD)</th><th>來源</th></tr></thead><tbody>
+    ${l.map((x, i)=>{ const p = portfolios.find(q=>q.id === x.pfId), sym = esc(coinSymbol(x.coin)), d = x.to - x.from;
+      return `<tr><td><input type="checkbox" data-prev-i="${i}"${x.on ? ' checked' : ''} aria-label="套用 ${sym}"></td><td><b>${sym}</b>${multi ? ` <span class="muted">${esc(p.name)}</span>` : ''}${x.inPf ? '' : ' <span class="tag-chip">新增</span>'}</td>
+        <td>${M(fmtQty(x.from))}</td><td><b>${M(fmtQty(x.to))}</b></td><td class="${signCls(d)}">${M((d > 0 ? '+' : '') + fmtQty(+d.toPrecision(10)))}</td><td class="${signCls(d)}">${M(fmtSigned(val(x), 0))}</td>
+        <td class="muted" style="white-space:normal;font-size:13px;">${x.srcs.map(esc).join('、')}${x.gap ? '<br><span class="warn">有來源沒查到</span>' : ''}</td></tr>`; }).join('')}</tbody></table></div>
+    <div style="margin:6px 0;">已選 ${on.length} 個幣，總值約變化 <b class="${signCls(on.reduce((s, x)=>s + val(x), 0))}">${M(fmtSigned(on.reduce((s, x)=>s + val(x), 0), 0))} TWD</b></div>
+    <button class="btn" data-prev="ok"${on.length ? '' : ' disabled'}>確認套用 ${on.length} 個幣</button> <button class="btn soft" data-prev="close">取消</button>
+    <div class="muted" style="font-size:13px;margin-top:4px;">套用前會先存一份還原點，也可以按「復原」。走勢圖會把這次變化標成「帳戶同步改寫」，不算成漲跌。</div>`;
+}
+function onAcctPreviewChange(e){
+  const i = e.target.dataset.prevI;
+  if(i === undefined || !acctPlan) return;
+  acctPlan.items[i].on = e.target.checked;
+  renderAcctPreview();
+  const again = $('acct-preview').querySelector(`[data-prev-i="${i}"]`);
+  if(again) again.focus();
+}
+// 確認後寫入。預覽期間數量被改過的幣不套用
+function confirmAcctPreview(){
+  const pick = acctPlan ? acctPlan.items.filter(x=>x.on) : [], pfOf = x => portfolios.find(p=>p.id === x.pfId);
+  if(!pick.length) return 0;
+  if(pick.some(x=>{ const p = pfOf(x); return !p || isTxCoin(p, x.coin) || !sameQty(Number(p.holding[x.coin]) || 0, x.from); })){
+    alert('預覽期間持有數量有變動，已重新比對，請再確認一次。');
+    openAcctPreview(null, null);
+    return 0;
+  }
+  takeSnapshot('套用帳戶餘額前');
+  let added = false;
+  const prev = pick.map(x=>({pfId: x.pfId, coin: x.coin, to: x.to, h: pfOf(x).holding[x.coin], inPf: pfOf(x).cryptos.includes(x.coin)}));
+  for(const x of pick){
+    const p = pfOf(x);
+    if(!p.cryptos.includes(x.coin)){ p.cryptos.push(x.coin); added = true; }
+    if(x.to > 0) p.holding[x.coin] = x.to; else delete p.holding[x.coin];
+    markFlowCause('sync', x.pfId, x.coin);
+  }
+  acctPlan = null;
   savePortfolios();
   renderAll(lastPrices);
   renderTxSection();
   if(added) renderAlertForm();
   scheduleFetch();
-  if(auto) $('acct-status').textContent += `；已自動更新 ${n} 個幣的持有數量`;
+  const n = pick.length, line = (x, f) => `${coinSymbol(x.coin)} ${f(x.from)} → ${f(x.to)}`, tail = n > 6 ? ` 等 ${n} 個幣` : '';
+  logEvent('sync', '套用查到的餘額：' + pick.slice(0, 6).map(x=>line(x, fmtQty)).join('、') + tail, {mask: '套用查到的餘額：' + pick.slice(0, 6).map(x=>coinSymbol(x.coin)).join('、') + tail});
+  pushUndo(`套用 ${n} 個幣的帳戶餘額`, ()=>{
+    // 只還原數量仍等於當時套用值的幣；之後又改過的不動
+    const ok = prev.filter(x=>{ const p = pfOf(x); return p && !isTxCoin(p, x.coin) && sameQty(Number(p.holding[x.coin]) || 0, x.to); });
+    if(!ok.length) return false;
+    for(const x of ok){
+      const p = pfOf(x);
+      if(x.h === undefined) delete p.holding[x.coin]; else p.holding[x.coin] = x.h;
+      if(!x.inPf) p.cryptos = p.cryptos.filter(c=>c !== x.coin);
+      markFlowCause('sync', x.pfId, x.coin);
+    }
+    if(acctReady()) renderAccounts();
+  });
+  renderAccounts();
   return n;
+}
+// 自動查詢後有差異：只提醒，不改資料；同樣的差異只提醒一次
+function noticeAcctDiffs(){
+  const l = accountDiffs(null, null), old = document.querySelector('#alert-banner [data-acct-diff]');
+  const sig = JSON.stringify(l.map(x=>[x.pfId, x.coin, +x.to.toPrecision(8), +x.from.toPrecision(8)]));
+  if(!l.length){ if(old) old.remove(); localStorage.removeItem('acct_notified'); return; }
+  $('acct-status').textContent += `；有 ${l.length} 個幣和目前持有不同，按「預覽並套用」確認後才會修改`;
+  if((mainTab === 'accounts' && !document.hidden) || localStorage.getItem('acct_notified') === sig) return; // 正在看比對表就不用再跳通知
+  localStorage.setItem('acct_notified', sig);
+  if(old) old.remove();
+  const item = document.createElement('div');
+  item.className = 'banner-item';
+  item.dataset.acctDiff = '1';
+  item.innerHTML = '<span style="flex:1;"></span><button class="btn" data-a="view">查看差異</button><button class="btn soft" data-a="close">稍後</button>';
+  item.querySelector('span').textContent = `🔄 查到的餘額有 ${l.length} 個幣和目前持有不同（${l.slice(0, 4).map(x=>coinSymbol(x.coin)).join('、')}${l.length > 4 ? '…' : ''}），還沒有修改任何資料。`;
+  item.addEventListener('click', e=>{
+    const a = e.target.dataset && e.target.dataset.a;
+    if(!a) return;
+    item.remove();
+    if(a === 'view'){ setTab('accounts', true); openAcctPreview(null, null); }
+  });
+  $('alert-banner').appendChild(item);
 }
 function renderAccounts(){
   const pfOpts = portfolios.map(p=>`<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
@@ -505,6 +603,7 @@ function renderAccounts(){
     sel.innerHTML = pfOpts;
     sel.value = portfolios.some(p=>p.id === prev) ? prev : (curPf() || portfolios[0]).id;
   });
+  renderAcctPreview();
   $('acct-auto').checked = acctAuto;
   if(document.activeElement !== $('exch-proxy')) $('exch-proxy').value = exchProxy;
   if(document.activeElement !== $('sol-rpc')) $('sol-rpc').value = solRpc;
@@ -540,13 +639,13 @@ function renderAccounts(){
     if(!rows.length) continue;
     const manualDiff = rows.filter(r=>!r.tx && !sameQty(r.qty, r.cur)).length;
     boxes.push(`<div class="section-box" style="margin-top:8px;"><div class="hist-head"><b>「${esc(p.name)}」</b>
-      ${manualDiff ? `<button class="btn soft" data-acct-all="${esc(p.id)}">全部套用到沒有交易紀錄的幣（${manualDiff}）</button>` : ''}</div>
+      ${manualDiff ? `<button class="btn soft" data-acct-all="${esc(p.id)}">預覽並套用（${manualDiff} 個沒有交易紀錄的幣）</button>` : ''}</div>
       <div class="table-wrap"><table><thead><tr><th>幣種</th><th>查到的餘額</th><th>目前持有</th><th>差額</th><th>來源</th><th></th></tr></thead><tbody>
       ${rows.map(r=>{
         const same = sameQty(r.qty, r.cur);
         const act = same ? '<span class="muted">一致</span>'
           : r.tx ? `<button class="btn soft" data-acct-recon="${esc(r.id)}" data-pf="${esc(p.id)}" data-qty="${r.qty}" title="這個幣有交易紀錄，用對帳補上差額">對帳</button>`
-          : `<button class="btn soft" data-acct-apply="${esc(r.id)}" data-pf="${esc(p.id)}">${r.inPf ? '套用' : '加入並套用'}</button>`;
+          : `<button class="btn soft" data-acct-apply="${esc(r.id)}" data-pf="${esc(p.id)}">${r.inPf ? '預覽套用' : '預覽加入'}</button>`;
         return `<tr><td>${esc(coinSymbol(r.id))}${r.tx ? '<span class="tx-badge" title="有交易紀錄">📒</span>' : ''}</td><td>${M(fmtQty(r.qty))}</td><td>${r.inPf ? M(fmtQty(r.cur)) : '<span class="muted">不在組合中</span>'}</td>
           <td class="${same ? '' : signCls(r.diff)}">${same ? '0' : M((r.diff > 0 ? '+' : '') + fmtQty(+r.diff.toPrecision(10)))}</td>
           <td class="muted" style="white-space:normal;font-size:13px;">${r.srcs.map(esc).join('、')}</td><td>${act}</td></tr>`;
@@ -622,9 +721,11 @@ function onAccountsClick(e){
     return;
   }
   const all = e.target.closest('[data-acct-all]');
-  if(all){ applyAccountBalances(all.dataset.acctAll, null); renderAccounts(); return; }
+  if(all){ openAcctPreview(all.dataset.acctAll, null); return; }
   const ap = e.target.closest('[data-acct-apply]');
-  if(ap){ applyAccountBalances(ap.dataset.pf, ap.dataset.acctApply); renderAccounts(); return; }
+  if(ap){ openAcctPreview(ap.dataset.pf, ap.dataset.acctApply); return; }
+  const pv = e.target.closest('[data-prev]');
+  if(pv){ if(pv.dataset.prev === 'ok') confirmAcctPreview(); else closeAcctPreview(); return; }
   const rc = e.target.closest('[data-acct-recon]');
   if(rc){
     const pfId = rc.dataset.pf, coin = rc.dataset.acctRecon, qty = rc.dataset.qty;

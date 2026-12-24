@@ -21,7 +21,7 @@
   </script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3"></script>
   <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-datalabels@2.2.0"></script>
-  <link rel="stylesheet" href="app.css?v=7">
+  <link rel="stylesheet" href="app.css?v=8">
 </head>
 <body>
   <div class="container">
@@ -126,10 +126,18 @@
     <div class="kpi-grid" id="kpi-grid"></div>
     <div class="overview">
       <div class="pie-box">
+        <div class="pie-head"><div class="seg" id="pie-view" role="group" aria-label="圓餅圖分組"><button data-view="coin">依幣種</button><button data-view="cat">依類別</button></div></div>
         <canvas id="pieChart" role="img" aria-label="資產配置圓餅圖"></canvas>
       </div>
-      <div class="section-box" id="health-card"></div>
+      <div class="overview-side">
+        <div class="section-box" id="compare-card" hidden></div>
+        <div class="section-box" id="health-card"></div>
+      </div>
     </div>
+    <details id="cat-wrap" class="tx-details"><summary>調整幣種分類（主流幣／穩定幣／山寨幣）</summary>
+      <div class="muted" style="font-size:13px;">分類會用在圓餅圖的「依類別」、再平衡的「略過穩定幣」和「穩定幣比例」提醒。</div>
+      <div id="cat-list" class="alert-form" style="margin-top:6px;"></div>
+    </details>
     <div class="section-box" id="opening-panel" hidden></div>
 
     <div class="table-tools">
@@ -158,11 +166,17 @@
 
     <div class="section" id="rebalance-wrap" hidden>
       <h4>目標配置與再平衡建議</h4>
+      <div class="alert-form" id="rebal-ctl" hidden>
+        <label>偏離門檻 <input type="number" id="rebal-th" min="0" max="50" step="any" style="width:64px;"> %</label>
+        <label>最小交易金額 NT$ <input type="number" id="rebal-min" min="0" step="any" style="width:90px;"></label>
+        <label title="把穩定幣當成現金：不列出穩定幣的買賣，其他幣的買賣就用穩定幣收付"><input type="checkbox" id="rebal-skip"> 略過穩定幣</label>
+        <button class="btn" id="rebal-copy" onclick="copyRebalance()">📋 複製下單清單</button>
+      </div>
       <div id="rebalance-body"></div>
       <div class="section-box" id="contrib-box" style="margin-top:10px;" hidden>
         <div class="contrib-row">
           <b>只買不賣試算：</b>預計再投入 NT$
-          <input type="number" id="contrib-amt" min="0" step="any" placeholder="例如 30000" aria-label="預計再投入金額（台幣）">
+          <input type="number" id="contrib-amt" class="money" min="0" step="any" placeholder="例如 30000" aria-label="預計再投入金額（台幣）"> <span id="contrib-src" class="muted" style="font-size:13px;"></span>
         </div>
         <div id="contrib-result"></div>
       </div>
@@ -263,6 +277,9 @@
       <div class="hist-head">
         <h4 id="hist-title">資產總值歷史走勢</h4>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <div class="seg" id="hist-mode" role="group" aria-label="顯示內容">
+            <button data-mode="twr">報酬率</button><button data-mode="value">資產總值</button>
+          </div>
           <div class="seg" id="hist-range" role="group" aria-label="期間">
             <button data-range="7">7 天</button><button data-range="30">30 天</button><button data-range="90">90 天</button><button data-range="180">180 天</button><button data-range="365">1 年</button><button data-range="0">全部</button>
           </div>
@@ -271,11 +288,16 @@
           </div>
         </div>
       </div>
-      <canvas id="historyChart" height="90" role="img" aria-label="資產總值歷史走勢圖"></canvas>
+      <div id="hist-mode-note" class="muted" style="font-size:13px;"></div>
+      <div id="hist-jumps" class="section-box" style="margin:6px 0;" hidden></div>
+      <canvas id="historyChart" height="90" role="img" aria-label="投資報酬與資產總值歷史走勢圖"></canvas>
       <div id="history-stats" class="history-stats"></div>
+      <div class="sub-title">各幣期間貢獻度</div>
+      <div id="coin-contrib" class="section-box"></div>
+      <details id="hist-flows-wrap" class="tx-details" hidden><summary>同步／手動改寫持倉的紀錄 <span id="hist-flows-count" class="muted"></span></summary><div id="hist-flows"></div></details>
       <details id="hist-rebuild-wrap" class="tx-details">
         <summary>從交易紀錄回推歷史走勢</summary>
-        <div class="muted" style="font-size:13px;margin-top:4px;">用交易紀錄算出每天的持有數量與成本，乘上當天收盤價（Binance／OKX／CoinGecko）和匯率，補上網頁沒有開的日子，最多約 3 年。沒有交易紀錄的幣以目前數量計算；今天的紀錄仍由即時價格記錄。</div>
+        <div class="muted" style="font-size:13px;margin-top:4px;">用交易紀錄算出每天的持有數量與成本，乘上當天收盤價（Binance／OKX／CoinGecko）和匯率，補上網頁沒有開的日子，最多約 3 年。沒有交易紀錄的幣以目前數量計算（有記錄到的數量變化會還原）；今天的紀錄仍由即時價格記錄。</div>
         <div class="alert-form" style="margin-top:6px;">
           <select id="hist-rebuild-mode" aria-label="回推方式"><option value="fill">只補沒有紀錄的日子</option><option value="all">全部重算（覆蓋已記錄的日子，今天除外）</option></select>
           <button class="btn" id="hist-rebuild-btn" onclick="rebuildHistory()">開始回推</button>
@@ -294,14 +316,14 @@
           <label>期間 <select id="risk-days"><option value="90">近 90 天</option><option value="180">近 180 天</option><option value="365" selected>近 1 年</option><option value="730">近 2 年</option></select></label>
           <label>幣別 <select id="risk-cur" onchange="setAnalysisCur(this.value, true)"><option value="TWD">TWD</option><option value="USD">USD</option></select></label>
           <label>無風險利率 <input type="number" id="risk-rf" min="0" max="20" step="any" value="1.5" style="width:70px;"> %</label>
-          <button class="btn" id="risk-btn" onclick="runRisk()">計算</button>
+          <button class="btn" id="risk-btn" onclick="runRisk()">重新計算</button>
         </div>
         <div id="risk-out"></div>
       </div>
     </div>
     <div class="section">
       <h4>再平衡回測</h4>
-      <div class="section-box">
+      <div class="section-box" id="bt-box">
         <div class="muted" style="font-size:13px;">用歷史價格模擬：期初照配置比例買入後，「一直不動」和「定期／偏離時再平衡回到配置」各會變成多少。配置比例來自目前檢視的投資組合（有填滿 100% 的目標 % 時用目標，否則用目前占比）。選 TWD 時依歷史匯率換算；不含稅與滑價。</div>
         <div class="alert-form" style="margin-top:6px;">
           <label>配置 <select id="bt-weights"><option value="target">目標 %</option><option value="current">目前占比</option></select></label>
@@ -309,35 +331,40 @@
           <label>幣別 <select id="bt-cur" onchange="setAnalysisCur(this.value, true)"><option value="TWD">TWD</option><option value="USD">USD</option></select></label>
           <label>偏離門檻 <input type="number" id="bt-th" min="1" max="50" step="any" value="5" style="width:60px;"> %</label>
           <label>手續費 <input type="number" id="bt-fee" min="0" max="5" step="any" value="0.1" style="width:60px;"> %</label>
-          <button class="btn" id="bt-btn" onclick="runBacktest()">開始回測</button>
+          <button class="btn" id="bt-btn" onclick="runBacktest()">重新計算</button>
+          <button class="btn soft" data-scen="save" data-kind="bt">儲存這組情境</button>
         </div>
         <div id="bt-out"></div>
         <canvas id="btChart" height="90" hidden role="img" aria-label="再平衡回測走勢圖"></canvas>
+        <div id="bt-scen"></div>
       </div>
     </div>
     <div class="section">
       <h4>目標試算</h4>
-      <div class="section-box">
-        <div class="muted" style="font-size:13px;">設定目標金額，依每月投入和假設的報酬率估算多久能達成；另外用蒙地卡羅模擬（1000 種隨機走勢，報酬為對數常態分布）看各時間點達成的機率。起始金額預設為目前總資產，每月投入預設為啟用中的定期定額合計。加密貨幣波動很大，這只是假設情境的試算，不是預測。</div>
+      <div class="section-box" id="goal-box">
+        <div class="muted" style="font-size:13px;">設定目標金額，依每月投入和假設的報酬率估算多久能達成；另外用蒙地卡羅模擬（1000 種隨機走勢，報酬為對數常態分布）看各時間點達成的機率。加密貨幣波動很大，這只是假設情境的試算，不是預測。</div>
         <div class="alert-form" style="margin-top:6px;">
-          <label>目標 NT$ <input type="number" id="goal-target" min="0" step="any" style="width:130px;" placeholder="例如 10000000"></label>
-          <label>起始 NT$ <input type="number" id="goal-start" min="0" step="any" style="width:130px;"></label>
-          <label>每月投入 NT$ <input type="number" id="goal-monthly" min="0" step="any" style="width:100px;"></label>
+          <label>目標 NT$ <input type="number" id="goal-target" class="money" min="0" step="any" style="width:130px;" placeholder="例如 10000000"></label>
+          <label>起始 NT$ <input type="number" id="goal-start" class="money" min="0" step="any" style="width:130px;"></label>
+          <label>每月投入 NT$ <input type="number" id="goal-monthly" class="money" min="0" step="any" style="width:100px;"></label>
           <label>年報酬 <input type="number" id="goal-ret" step="any" value="15" style="width:60px;"> %</label>
           <label>年化波動 <input type="number" id="goal-vol" min="0" step="any" value="60" style="width:60px;"> %</label>
           <label>最多 <input type="number" id="goal-years" min="1" max="50" step="1" value="20" style="width:50px;"> 年</label>
-          <button class="btn" onclick="runGoal()">試算</button>
+          <button class="btn" onclick="runGoal()">重新計算</button>
+          <button class="btn soft" data-scen="save" data-kind="goal">儲存這組情境</button>
         </div>
+        <div id="goal-src" class="muted" style="font-size:13px;"></div>
         <div id="goal-out"></div>
         <canvas id="goalChart" height="90" hidden role="img" aria-label="目標試算走勢圖"></canvas>
+        <div id="goal-scen"></div>
       </div>
     </div>
     </div>
 
     <div class="tab-pane" data-tab="accounts" role="tabpanel" id="pane-accounts" aria-labelledby="tab-accounts" tabindex="-1">
     <div class="section">
-      <div class="hist-head"><h4>同步與備份狀態</h4><button class="btn soft" onclick="toggleSettings(true, 'sync')">雲端同步設定</button></div>
-      <div class="section-box sync-overview"></div>
+      <div class="hist-head"><h4>同步與提醒狀態中心</h4><button class="btn soft" onclick="toggleSettings(true, 'sync')">雲端同步設定</button></div>
+      <div class="section-box status-center"></div>
     </div>
     <div class="section">
       <h4>鏈上錢包地址</h4>
@@ -387,11 +414,12 @@
       <div class="hist-head">
         <h4>餘額比對</h4>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-          <label style="font-size:14px;"><input type="checkbox" id="acct-auto"> 每 30 分鐘自動查詢，沒有交易紀錄的幣直接改成查到的數量</label>
+          <label style="font-size:14px;"><input type="checkbox" id="acct-auto"> 每 30 分鐘自動查詢，數量有差異時通知我（確認後才會修改）</label>
           <button class="btn" id="acct-refresh" onclick="refreshAccounts(true)">查詢全部餘額</button>
         </div>
       </div>
       <div id="acct-status" class="muted" style="font-size:13px;" role="status" aria-live="polite"></div>
+      <div id="acct-preview" class="section-box" style="margin:8px 0;" hidden></div>
       <div id="acct-compare"></div>
     </div>
     </div>
@@ -400,6 +428,17 @@
     <div class="section">
       <h4>價格與配置提醒</h4>
       <div class="section-box">
+        <div class="sub-title" style="margin-top:0;">常用範本</div>
+        <div class="tpl-grid">
+          <div class="tpl"><b>跌破買入均價</b><div class="alert-form"><select id="tpl-cost-coin" aria-label="跌破買入均價：幣種"></select><label>再低 <input type="number" id="tpl-cost-buf" min="0" max="99" step="any" value="0" style="width:60px;"> %</label><button class="btn" onclick="addAlertTemplate('cost')">建立</button></div>
+            <div class="muted">價格低於你的平均成本時通知；加碼後門檻會跟著均價更新。</div></div>
+          <div class="tpl"><b>配置偏離目標</b><div class="alert-form"><select id="tpl-drift-pf" aria-label="配置偏離目標：投資組合"></select><label>超過 <input type="number" id="tpl-drift-v" min="0" max="99" step="any" value="5" style="width:60px;"> %</label><button class="btn" onclick="addAlertTemplate('drift')">建立</button></div>
+            <div class="muted">任何一個幣的占比和目標差太多時通知，提醒你該再平衡了。</div></div>
+          <div class="tpl"><b>穩定幣比例過低</b><div class="alert-form"><label>低於 <input type="number" id="tpl-stable-v" min="0" max="99" step="any" value="10" style="width:60px;"> %</label><button class="btn" onclick="addAlertTemplate('stable')">建立</button></div>
+            <div class="muted">手上的穩定幣（可以加碼的現金）占總資產太少時通知。</div></div>
+        </div>
+        <div id="tpl-status" style="font-size:14px;margin:4px 0;" role="status" aria-live="polite"></div>
+        <div class="sub-title">自訂提醒</div>
         <div class="alert-form">
           當
           <select id="alert-target" aria-label="提醒對象"></select>
@@ -411,6 +450,10 @@
         <div class="muted" style="font-size:13px;">每次刷新價格時檢查；觸發後會跳出通知並暫停該提醒，需要時可重新啟用（「24h 漲跌 %」提醒觸發 24 小時後會自動重新啟用）。頁面要保持開啟才會檢查。「配置偏離目標」需要先在表格填好目標 %（合計 100%），任一幣種的占比和目標差超過設定的百分點就提醒。</div>
         <div id="alert-list"></div>
       </div>
+    </div>
+    <div class="section">
+      <h4>同步與提醒狀態中心</h4>
+      <div class="section-box status-center"></div>
     </div>
     <div class="section">
       <h4>推播到手機（Telegram／Discord）</h4>
@@ -462,7 +505,7 @@
     // 開頁時先把這些 key 全部讀進記憶體（JSON 字串），再執行主程式，主程式照樣用同步的 loadJSON / saveJSON。
     // 寫入時先更新記憶體、再非同步寫進 IndexedDB；IndexedDB 不能用時（例如隱私模式限制）整個退回 localStorage。
     const STORE = (() => {
-      const KEYS = new Set(['portfolios', 'asset_history', 'btc_history', 'fx_hist', 'cg_coins_list', 'last_prices', 'last_import', 'pf_snapshots']);
+      const KEYS = new Set(['portfolios', 'asset_history', 'btc_history', 'fx_hist', 'cg_coins_list', 'last_prices', 'last_import', 'pf_snapshots', 'hist_px']);
       const mem = new Map();
       let db = null, bc = null, failed = false;
       const S = {
@@ -573,9 +616,9 @@
     })();
     // 讀完 IndexedDB 再依序載入 calc.js（計算核心）與 app.js（主程式）；
     // 資料已經搬進 IndexedDB 卻打不開時，停下來提示，不要用空資料啟動
-    const APP_VER = '8'; // 改了任何 .js / app.css 時一起調高，避免瀏覽器快取到舊檔
+    const APP_VER = '9'; // 改了任何 .js / app.css 時一起調高，避免瀏覽器快取到舊檔
     // 依序載入：calc.js（計算核心）→ app.js（主程式）→ 各功能檔；全部載入後才啟動 initApp
-    const APP_FILES = ['calc.js', 'app.js', 'import.js', 'tx-tools.js', 'analysis.js', 'overview.js'];
+    const APP_FILES = ['calc.js', 'app.js', 'import.js', 'tx-tools.js', 'analysis.js', 'overview.js', 'insight.js'];
     // 可選：載入失敗（網路或防毒軟體誤判攔截）時照常啟動，只有帳戶同步不能用
     const OPTIONAL_FILES = ['accounts.js'];
     function showFatal(html){

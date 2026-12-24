@@ -193,7 +193,7 @@ runSuite(async ({ORIGIN, send, ev, navigate, waitFor, check, assert, eqv, sleep}
   await check('同步狀態顯示服務、帳號與上次成功時間；失敗會標示', async ()=>{
     await ev(`(()=>{ const real = window.fetch; window.__real = real; window.fetch = async (u, o)=>String(u).startsWith('https://api.github.com') ? new Response(JSON.stringify({id: 'abcdef123456', owner: {login: 'demo-user'}, files: {}}), {status: 200}) : real(u, o);
       syncCfg = {token: 't', gist: '', pass: 'x', auto: false}; return syncPush(true); })()`);
-    let t = await ev(`document.querySelector('#pane-accounts .sync-overview').textContent`);
+    let t = await ev(`document.querySelector('#pane-accounts .status-center').textContent`);
     assert(t.includes('demo-user') && /上次成功同步：\d/.test(t) && t.includes('本機還原點') && t.includes('備份檔'), t);
     assert(await ev(`!document.getElementById('sync-chip').hidden && document.getElementById('sync-chip').textContent.includes('已同步')`));
     await ev(`(async()=>{ window.fetch = async ()=>new Response('{}', {status: 401}); await sleep(5); await syncPush(true); await syncPull(true); window.fetch = window.__real; })()`);

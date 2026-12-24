@@ -26,7 +26,7 @@ function renderOverview(view){
   setHtml($('kpi-grid'),
     card(`總值${view.pf ? '' : '（全部合併）'}`, `NT$ ${M(fmtMoney(view.totalTWD, 0))}`, `≈ US$ ${M(fmtMoney(view.totalUSD, 0))}`) +
     (c ? card('24 小時變化', fmtPct(c.pct), `${M('NT$ ' + fmtSigned(c.diff, 0))}${c.partial ? '（部分幣種）' : ''}`, signCls(c.diff)) : card('24 小時變化', '-', '還沒有漲跌資料')) +
-    (d ? card('最大配置偏離', `${d.dev.toFixed(1)}%`, `${view.pf ? '' : `「${esc(d.pf.name)}」`}${esc(coinSymbol(d.id))} 偏離目標最多`, d.dev >= 5 ? 'warn' : '')
+    (d ? card('最大配置偏離', `${d.dev.toFixed(1)}%`, `${view.pf ? '' : `「${esc(d.pf.name)}」`}${esc(coinSymbol(d.id))} 偏離目標最多`, d.dev >= rebalCfg.th ? 'warn' : '')
        : card('最大配置偏離', '-', '目標合計 100% 後才會計算')) +
     (h.score === null ? card('資料完整度', '-', '還沒有持倉') : card('資料完整度', `${h.score}%`, h.items.length ? `${h.items.length} 個項目待補` : '資料齊全', h.score < 100 ? 'warn' : 'up')));
   renderHealth(h, view);
@@ -328,23 +328,48 @@ function maskSecrets(){ document.querySelectorAll('.secret-wrap').forEach(w=>set
 let syncInfo = loadJSON('sync_info', {}) || {};
 function noteSync(patch){ syncInfo = Object.assign(syncInfo, patch); saveJSON('sync_info', syncInfo); renderSyncOverview(); }
 function noteBackup(kind){ saveJSON('last_backup', {ts: Date.now(), kind}); renderSyncOverview(); }
+// .sync-overview：設定選單裡的精簡版（錢包合併成一列）；.status-center：每個錢包、交易所、提醒、推播、Worker 各一列，加上最近觸發紀錄
 function renderSyncOverview(){
-  const rows = [], when = ts => ts ? fmtTime(ts) : '尚未成功過';
+  const rows = [], full = [], when = ts => ts ? fmtTime(ts) : '尚未成功過';
   const failed = syncInfo.errAt && syncInfo.errAt > (syncInfo.okAt || 0);
   rows.push(['雲端同步', !syncCfg.token ? '<span class="muted">尚未設定</span>'
     : `GitHub Gist，帳號 <b>${syncInfo.owner ? esc(syncInfo.owner) : '（同步一次後顯示）'}</b>，Gist ID ${syncCfg.gist ? esc(syncCfg.gist.slice(0, 6)) + '…' : '（上傳後建立）'}，${syncCfg.auto ? '自動' : '手動'}、${syncCfg.pass ? '已加密' : '<span class="warn">未加密</span>'}`,
-    syncCfg.token ? `上次成功同步：${when(syncInfo.okAt)}${syncInfo.okAt && syncInfo.kind ? `（${esc(syncInfo.kind)}）` : ''}${failed ? `<br><span class="warn">⚠ ${fmtTime(syncInfo.errAt)} 失敗：${esc(syncInfo.err || '')}</span>` : ''}` : '-']);
+    syncCfg.token ? `上次成功同步：${when(syncInfo.okAt)}${syncInfo.okAt && syncInfo.kind ? `（${esc(syncInfo.kind)}）` : ''}${failed ? `<br><span class="warn">⚠ ${fmtTime(syncInfo.errAt)} 失敗：${esc(syncInfo.err || '')}</span>` : ''}` : '-', !syncCfg.token ? 'off' : failed ? 'bad' : syncInfo.okAt ? 'ok' : 'wait']);
+  if(!acctReady()) full.push(...rows);
   if(acctReady()){
     const last = b => `上次成功查詢：${b && b.ts ? fmtTime(b.ts) : '尚未成功過'}${b && b.err && (!b.ts || b.errTs > b.ts) ? `<br><span class="warn">⚠ ${esc(b.err)}</span>` : ''}`;
-    for(const k of exchSources()) rows.push(['交易所', `${EXCH_LABEL[k.ex]}，API Key ${esc(k.hint || exchMetaOf([k])[0].hint)}${exchLocked ? '（🔒 已鎖定，解鎖後才會查詢）' : exchEnc ? '' : ' <span class="warn">未加密</span>'}`, last(acctBal[k.id])]);
+    for(const k of exchSources()) rows.push(['交易所', `${EXCH_LABEL[k.ex]}，API Key ${esc(k.hint || exchMetaOf([k])[0].hint)}${exchLocked ? '（🔒 已鎖定，解鎖後才會查詢）' : exchEnc ? '' : ' <span class="warn">未加密</span>'}`, last(acctBal[k.id]), acctBal[k.id] && acctBal[k.id].err && (!acctBal[k.id].ts || acctBal[k.id].errTs > acctBal[k.id].ts) ? 'bad' : exchLocked ? 'wait' : acctBal[k.id] ? 'ok' : 'wait']);
+    full.push(...rows);
+    for(const w of wallets){
+      const b = acctBal[w.id], bad = b && b.err && (!b.ts || b.errTs > b.ts), p = acctPfOf(w);
+      full.push(['錢包', `${w.label ? `<b>${esc(w.label)}</b>，` : ''}${esc(WALLET_CHAINS[w.chain].label)} <code title="${esc(w.addr)}">${esc(shortAddr(w.addr))}</code> → ${p ? esc(p.name) : '<span class="warn">投資組合已刪除</span>'}${b && b.warn ? `<br><span class="warn">⚠ ${esc(b.warn)}</span>` : ''}`, last(b), bad ? 'bad' : b && b.ts ? 'ok' : 'wait']);
+    }
+    if(!wallets.length) full.push(['錢包', '<span class="muted">尚未新增地址</span>', '-', 'off']);
+    if(!exchSources().length) full.push(['交易所', '<span class="muted">尚未新增 API</span>', '-', 'off']);
     if(wallets.length){
       const ts = wallets.map(w=>acctBal[w.id] && acctBal[w.id].ts || 0), bad = wallets.filter(w=>{ const b = acctBal[w.id]; return b && b.err && (!b.ts || b.errTs > b.ts); }).length;
       rows.push(['鏈上錢包', `${wallets.length} 個地址（明細見「帳戶同步」分頁）`, `上次成功查詢：${when(Math.max(...ts))}${bad ? `<br><span class="warn">⚠ ${bad} 個地址查詢失敗</span>` : ''}`]);
     }
   }
+  const on = priceAlerts.filter(a=>a.active).length, hit = priceAlerts.filter(a=>!a.active && a.triggeredAt).length, chk = Number(loadJSON('alert_checked', 0)) || 0;
+  full.push(['提醒', !priceAlerts.length ? '<span class="muted">尚未建立，可以用「提醒」分頁的常用範本</span>' : `${on} 個監控中${hit ? `、<span class="warn">${hit} 個已觸發</span>（重新啟用後才會再檢查）` : ''}`,
+    priceAlerts.length ? `上次檢查：${chk ? fmtTime(chk) : '還沒檢查'}` : '-', !priceAlerts.length ? 'off' : on ? 'ok' : 'wait']);
+  const pl = loadJSON('push_last', null), chs = [pushCfg.tgToken && pushCfg.tgChat ? 'Telegram' : '', pushCfg.dcHook ? 'Discord' : ''].filter(Boolean);
+  full.push(['推播', chs.length ? `${chs.join('、')}：${pushCfg.alerts !== false ? '提醒' : '<span class="warn">提醒推播已關閉</span>'}${pushCfg.daily ? `、每日摘要（${String(pushCfg.hour).padStart(2, '0')}:00 後）` : ''}${workerPushing() ? '，由 Worker 送出' : ''}` : '<span class="muted">尚未設定 Telegram 或 Discord</span>',
+    pl ? `上次推播：${fmtTime(pl.ts)}（${esc(pl.ch)}，${pl.ok === false ? `<span class="warn">失敗：${esc(pl.msg || '')}</span>` : pl.ok ? '已送達' : '已送出，瀏覽器無法確認是否送達'}）` : chs.length ? '網頁還沒有推播過' : '-', !chs.length ? 'off' : pl && pl.ok === false ? 'bad' : 'ok']);
+  const we = workerCfg.err || workerCfg.pullErr || workerCfg.lastError;
+  full.push(['Worker', !workerOn() ? '<span class="muted">尚未設定（網頁關掉時不會檢查提醒）</span>' : `${workerCfg.ok ? '已啟用，每 5 分鐘在背景檢查' : '<span class="warn">還沒同步成功</span>'}${workerCfg.ok && !(workerCfg.v >= 2) ? '<br><span class="warn">Worker 是舊版：不支援「穩定幣占比」提醒（改由網頁檢查），更新方式見 README</span>' : ''}`,
+    workerOn() ? `上次檢查：${workerCfg.lastRun ? `${fmtTime(workerCfg.lastRun)}（最多每小時回報一次）` : '還沒有紀錄'}${we ? `<br><span class="warn">⚠ ${esc(we)}</span>` : ''}` : '-', !workerOn() ? 'off' : !workerCfg.ok || we ? 'bad' : 'ok']);
   const snap = (loadJSON('pf_snapshots', []) || [])[0], bk = loadJSON('last_backup', null);
-  rows.push(['本機還原點', '存在這個瀏覽器裡', `最近一份：${snap ? `${fmtTime(snap.ts)}（${esc(snap.reason)}）` : '還沒有'}`]);
-  rows.push(['備份檔', '下載到這台裝置', `上次備份：${bk ? `${fmtTime(bk.ts)}（${esc(bk.kind)}）` : '還沒有紀錄，建議按「匯出」存一份'}`]);
+  const common = rows.length;
+  rows.push(['本機還原點', '存在這個瀏覽器裡', `最近一份：${snap ? `${fmtTime(snap.ts)}（${esc(snap.reason)}）` : '還沒有'}`, snap ? 'ok' : 'wait']);
+  rows.push(['備份檔', '下載到這台裝置', `上次備份：${bk ? `${fmtTime(bk.ts)}（${esc(bk.kind)}）` : '還沒有紀錄，建議按「匯出」存一份'}`, bk ? 'ok' : 'wait']);
+  full.push(...rows.slice(common));
+  const ICON = {ok: ['✓', 'up', '正常'], bad: ['⚠', 'warn', '有問題'], wait: ['…', 'muted', '等待中'], off: ['–', 'muted', '未設定']};
+  const icon = k => { const [i, c, t] = ICON[k] || ICON.ok; return `<span class="st-icon ${c}" title="${t}" role="img" aria-label="${t}">${i}</span>`; };
+  const html = `<table class="sync-table"><tbody>${full.map(r=>`<tr><th scope="row">${icon(r[3])} ${r[0]}</th><td>${r[1]}</td><td>${r[2]}</td></tr>`).join('')}</tbody></table>
+    <div class="sub-title">最近觸發紀錄</div>${triggerLogHtml()}`;
+  document.querySelectorAll('.status-center').forEach(el=>setHtml(el, html));
   document.querySelectorAll('.sync-overview').forEach(el=>setHtml(el, `<table class="sync-table"><tbody>${rows.map(r=>`<tr><th scope="row">${r[0]}</th><td>${r[1]}</td><td>${r[2]}</td></tr>`).join('')}</tbody></table>`));
   const chip = $('sync-chip');
   chip.hidden = !syncCfg.token;

@@ -996,3 +996,160 @@ function interpRates(dates, knots, fallback){
   }
   return out;
 }
+
+/* ================= 幣種分類、再平衡計畫、再投入預設值 ================= */
+const COIN_CATS = {major: '主流幣', stable: '穩定幣', alt: '山寨幣'};
+// 主流幣：市值長期在前段的公鏈幣，加上它們的包裝／質押版本
+const MAJOR_IDS = new Set(['bitcoin', 'ethereum', 'binancecoin', 'solana', 'ripple', 'wrapped-bitcoin', 'weth', 'staked-ether', 'wrapped-steth', 'coinbase-wrapped-btc', 'wbnb', 'wrapped-solana']);
+// over：使用者自訂的分類 {coinId: 'major'|'stable'|'alt'}
+function coinCategory(id, over){
+  if(over && Object.prototype.hasOwnProperty.call(COIN_CATS, over[id])) return over[id];
+  return STABLE_IDS.has(id) ? 'stable' : MAJOR_IDS.has(id) ? 'major' : 'alt';
+}
+// 依分類加總：固定順序，沒有持有也沒有目標的分類不列；target 為 null 表示這一類都沒填目標
+function groupByCategory(rows, over){
+  return Object.keys(COIN_CATS).map(cat=>{
+    const l = rows.filter(r=>coinCategory(r.id, over) === cat);
+    const t = l.filter(r=>r.target !== null && r.target !== undefined);
+    return {cat, rows: l, vTWD: l.reduce((s, r)=>s + r.vTWD, 0), pct: l.reduce((s, r)=>s + r.pct, 0), target: t.length ? t.reduce((s, r)=>s + r.target, 0) : null};
+  }).filter(g=>g.vTWD > 0 || g.target > 0);
+}
+// 再平衡計畫。cfg：{th: 偏離門檻（百分點）, min: 最小交易金額（台幣）, skipStable, isStable(id)}
+// 回傳每個幣的動作與不動作的原因（ok 已在目標、th 未達門檻、min 金額太小、stable 略過穩定幣、price 沒有價格）
+function rebalancePlan(rows, total, cfg){
+  const items = rows.filter(r=>(r.target || 0) > 0 || r.vTWD > 0).map(r=>{
+    const tgt = r.target || 0, diff = total * tgt / 100 - r.vTWD, dev = r.vTWD / total * 100 - tgt;
+    const why = Math.abs(dev) < 0.005 ? 'ok' : cfg.skipStable && cfg.isStable(r.id) ? 'stable' : Math.abs(dev) < cfg.th - 1e-9 ? 'th'
+      : Math.abs(diff) < cfg.min ? 'min' : !(r.twd > 0) ? 'price' : '';
+    return {r, tgt, dev, diff, why, act: why ? 'hold' : diff > 0 ? 'buy' : 'sell', qty: r.twd > 0 ? Math.abs(diff) / r.twd : null};
+  });
+  const sum = a => items.filter(x=>x.act === a).reduce((s, x)=>s + Math.abs(x.diff), 0);
+  const buy = sum('buy'), sell = sum('sell');
+  return {items, buy, sell, net: buy - sell};
+}
+// 四捨五入成好讀的金額（保留兩位有效數字）
+function niceAmount(v){
+  if(!(v > 0)) return 0;
+  const m = Math.pow(10, Math.max(0, Math.floor(Math.log10(v)) - 1));
+  return Math.round(v / m) * m;
+}
+// 只買不賣試算的預設金額：上次用過的 → 每月定期定額合計 → 總值的 5%
+function defaultContribution(last, dcaMonthly, total){
+  if(last > 0) return {amount: last, src: 'last'};
+  if(dcaMonthly > 0) return {amount: Math.round(dcaMonthly), src: 'dca'};
+  const v = niceAmount(total * 0.05);
+  return v > 0 ? {amount: Math.max(1000, v), src: 'pct'} : null;
+}
+// 目標試算的預設目標：大於目前總值兩倍的第一個 1／2／5 × 10^n
+function defaultGoalTarget(total){
+  if(!(total > 0)) return 1000000;
+  const x = total * 2, m = Math.pow(10, Math.floor(Math.log10(x)));
+  return [1, 2, 5, 10].map(k=>k * m).find(v=>v >= x);
+}
+
+/* ================= 資金進出事件（手動改數量、帳戶同步、還原） ================= */
+// 沒有交易紀錄的幣改了數量，總值會跳一階。每次記錄歷史時和上次的數量比對，把差額記成事件：
+// {id, date, at, kind:'sync'|'edit'|'restore'|'guess', twd, coins:[{pf, id, dq, twd}]}
+const FLOW_KINDS = {sync: '帳戶同步改寫', edit: '手動修改持倉', restore: '還原／匯入', guess: '補記的改寫'};
+const FLOW_MAX = 1000;
+// 目前數量：{pfId: {coin: [數量, 是否由交易紀錄計算(0/1)]}}
+function holdingBase(portfolios, isTx){
+  const out = {};
+  for(const p of portfolios){
+    const m = out[p.id] = {};
+    for(const id of p.cryptos){ const q = Number(p.holding[id]) || 0, t = isTx(p, id) ? 1 : 0; if(q > 0 || t) m[id] = [q, t]; } // 賣光的交易幣也要記，才不會被當成手動移除
+  }
+  return out;
+}
+// 兩次之間不是由交易紀錄造成的數量變化。現在由交易紀錄計算的幣不算（交易本身已有現金流）
+function diffHoldings(prev, now, priceOf){
+  const out = [];
+  for(const pf of new Set([...Object.keys(prev), ...Object.keys(now)])){
+    const a = prev[pf] || {}, b = now[pf] || {};
+    for(const id of new Set([...Object.keys(a), ...Object.keys(b)])){
+      if(b[id] && b[id][1]) continue;
+      const q0 = a[id] ? a[id][0] : 0, q1 = b[id] ? b[id][0] : 0, dq = q1 - q0;
+      if(Math.abs(dq) <= Math.max(q0, q1) * 1e-8) continue;
+      const px = priceOf(id);
+      if(px > 0) out.push({pf, id, dq, twd: dq * px});
+    }
+  }
+  return out;
+}
+// 加進事件清單（回傳新陣列）：同一天同一種原因合併成一筆，加加減減回到原點就拿掉
+function addFlowEvent(list, {id, date, at, kind, coins}){
+  const old = list.find(e=>e.date === date && e.kind === kind && kind !== 'guess');
+  const m = new Map((old ? old.coins : []).map(c=>[c.pf + '|' + c.id, Object.assign({}, c)]));
+  for(const c of coins){
+    const k = c.pf + '|' + c.id, x = m.get(k);
+    if(x){ x.dq += c.dq; x.twd += c.twd; if(Math.abs(x.dq) <= Math.abs(c.dq) * 1e-8) m.delete(k); }
+    else m.set(k, Object.assign({}, c));
+  }
+  const rest = list.filter(e=>e !== old), cs = [...m.values()];
+  if(!cs.length) return rest;
+  return [...rest, {id: old ? old.id : id, date, at, kind, twd: cs.reduce((s, c)=>s + c.twd, 0), coins: cs}]
+    .sort((a, b)=>a.date < b.date ? -1 : a.date > b.date ? 1 : 0).slice(-FLOW_MAX);
+}
+function normalizeFlowEvents(l){
+  return (Array.isArray(l) ? l : []).filter(e=>e && e.id && /^\d{4}-\d{2}-\d{2}$/.test(e.date) && FLOW_KINDS[e.kind] && typeof e.twd === 'number' && isFinite(e.twd))
+    .map(e=>({id: String(e.id), date: e.date, at: Number(e.at) || 0, kind: e.kind, twd: e.twd,
+      coins: (Array.isArray(e.coins) ? e.coins : []).filter(c=>c && c.id && isFinite(c.dq) && isFinite(c.twd)).map(c=>({pf: String(c.pf), id: String(c.id), dq: Number(c.dq), twd: Number(c.twd)}))}))
+    .sort((a, b)=>a.date < b.date ? -1 : a.date > b.date ? 1 : 0).slice(-FLOW_MAX);
+}
+// 兩台裝置的事件以 id 合併，同一筆取較新的
+function mergeFlowEvents(a, b){
+  const m = new Map();
+  for(const e of [...normalizeFlowEvents(a), ...normalizeFlowEvents(b)]) if(!m.has(e.id) || e.at > m.get(e.id).at) m.set(e.id, e);
+  return normalizeFlowEvents([...m.values()]);
+}
+// 沒有交易紀錄的幣在某一天結束時的數量 = 目前數量 − 之後各事件的變化
+function manualQtyAt(events, pf, coin, cur, date){
+  let q = cur;
+  for(const e of events) if(e.date > date) for(const c of e.coins) if(c.pf === pf && c.id === coin) q -= c.dq;
+  return q > cur * 1e-9 ? q : 0;
+}
+// 有交易紀錄的幣在某一天結束時的數量
+function txQtyAt(txs, coin, date){
+  const s = newTxStat('avg');
+  for(const t of txs) if(t.coin === coin && t.date <= date) stepTx(s, t);
+  return s.qty;
+}
+// 總值在一段期間內突然跳動、又沒有資金進出紀錄，而且和 BTC 走勢對不上：疑似當時改過持倉
+// pts：[{date, v, btc}]，回傳 [{date, prev, r, est: 估計的改寫金額（和 v 同幣別）}]
+function detectJumps(pts, inflows, toCur = v=>v, lim = 0.2){
+  const out = [], fl = [...inflows].sort((a, b)=>a[0] < b[0] ? -1 : 1);
+  for(let i = 1; i < pts.length; i++){
+    const a = pts[i - 1], b = pts[i];
+    const f = fl.reduce((s, [d, v])=>d > a.date && d <= b.date ? s + toCur(v, b) : s, 0), base = a.v + f;
+    if(!(base > 0)) continue;
+    const r = b.v / base - 1, m = a.btc && b.btc ? b.btc / a.btc - 1 : 0;
+    const days = Math.max(1, Math.round((Date.parse(b.date) - Date.parse(a.date)) / 864e5)), l = lim * Math.sqrt(Math.min(days, 9));
+    if(Math.abs(r) > l && Math.abs(r - m) > l) out.push({date: b.date, prev: a.date, r, est: b.v - base * (1 + m)});
+  }
+  return out;
+}
+// 各幣期間貢獻：損益 = 期末市值 − 期初市值 − 期間淨投入；貢獻度 = 損益 ÷ 平均投入資金（Modified Dietz）
+// items：[{id, q0, q1, p0, p1, flows:[[日期, 淨投入]]}]；缺價格的幣 gain 為 null
+function coinContribution(items, d0, d1){
+  const day = d => Date.parse(d) / 864e5, span = Math.max(1, day(d1) - day(d0));
+  const rows = items.map(x=>{
+    const fl = x.flows.filter(([d])=>d > d0 && d <= d1), net = fl.reduce((s, [, v])=>s + v, 0);
+    if((x.q0 > 0 && !(x.p0 > 0)) || (x.q1 > 0 && !(x.p1 > 0))) return {id: x.id, gain: null};
+    const v0 = x.q0 > 0 ? x.q0 * x.p0 : 0, v1 = x.q1 > 0 ? x.q1 * x.p1 : 0;
+    return {id: x.id, v0, v1, net, gain: v1 - v0 - net, avg: v0 + fl.reduce((s, [d, v])=>s + v * (day(d1) - day(d)) / span, 0)};
+  }).filter(r=>r.gain === null || r.v0 > 0 || r.v1 > 0 || r.net);
+  const ok = rows.filter(r=>r.gain !== null), base = ok.reduce((s, r)=>s + r.avg, 0), total = ok.reduce((s, r)=>s + r.gain, 0);
+  for(const r of ok) r.pct = base > 0 ? r.gain / base * 100 : null;
+  return {rows: rows.sort((a, b)=>(b.gain === null ? -Infinity : b.gain) - (a.gain === null ? -Infinity : a.gain)), base, total, pct: base > 0 ? total / base * 100 : null};
+}
+// 穩定幣占總值的百分比；有持有的幣缺價格時回傳 null
+function stableShare(holdings, twdOf, isStable){
+  let st = 0, tot = 0;
+  for(const [id, q] of Object.entries(holdings)){
+    if(!(q > 0)) continue;
+    const v = q * twdOf(id);
+    if(!(v > 0)) return null;
+    tot += v; if(isStable(id)) st += v;
+  }
+  return tot > 0 ? st / tot * 100 : null;
+}

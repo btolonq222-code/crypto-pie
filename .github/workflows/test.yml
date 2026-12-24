@@ -21,3 +21,7 @@ jobs:
         run: node tests/browser-overview.js
         env:
           BROWSER: /usr/bin/google-chrome
+      - name: 瀏覽器測試：再平衡、走勢、分析、同步（離線）
+        run: node tests/browser-decision.js
+        env:
+          BROWSER: /usr/bin/google-chrome

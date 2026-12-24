@@ -73,7 +73,9 @@ export function driftOf(pf, prices){
 const fmt = (v, d = 2) => Number(v).toLocaleString('en-US', {maximumFractionDigits: d});
 const fmtPct = v => (v > 0 ? '+' : '') + v.toFixed(2) + '%';
 const symOf = (cfg, id) => (cfg.symbols && cfg.symbols[id]) || String(id || '').toUpperCase();
-const ALERT_TITLE = {drift: '配置提醒', share: '配置提醒', chg: '漲跌提醒', pnl: '損益提醒', total: '價格提醒', coin: '價格提醒'};
+const ALERT_TITLE = {drift: '配置提醒', share: '配置提醒', stable: '配置提醒', chg: '漲跌提醒', pnl: '損益提醒', total: '價格提醒', coin: '價格提醒'};
+
+export const WORKER_VER = 2; // 2：支援「穩定幣占比」提醒。網頁依此判斷舊版 Worker 要不要改由網頁推播
 
 // 檢查一次：回傳 {messages, state}（state 是新的物件，不改動傳入的）
 export function evaluate(cfg, prices, oldState, now){
@@ -92,6 +94,10 @@ export function evaluate(cfg, prices, oldState, now){
       cur = a.coin ? (prices[a.coin] && typeof prices[a.coin].chg24 === 'number' ? prices[a.coin].chg24 : null) : tot.chg24;
       if(cur === null || !isFinite(cur)) continue;
       hit = a.op === 'up' ? cur >= a.value : a.op === 'down' ? -cur >= a.value : Math.abs(cur) >= a.value;
+    }else if(a.kind === 'stable'){ // 穩定幣占總資產 %
+      if(!tot.complete || !(tot.twd > 0)) continue;
+      cur = (cfg.stables || []).reduce((s, id)=>s + (Number((cfg.holdings || {})[id]) || 0) * (prices[id] ? prices[id].twd : 0), 0) / tot.twd * 100;
+      hit = a.op === 'above' ? cur >= a.value : cur <= a.value;
     }else if(a.kind === 'pnl' || a.kind === 'share'){
       if(!tot.complete || !(tot.twd > 0)) continue;
       if(a.kind === 'pnl'){ if(!(cfg.cost && cfg.cost.complete && cfg.cost.total > 0)) continue; cur = (tot.twd - cfg.cost.total) / cfg.cost.total * 100; }
@@ -109,7 +115,7 @@ export function evaluate(cfg, prices, oldState, now){
     }
     if(!hit) continue;
     state.fired[a.id] = {at: now, value: cur, ...(hitCoin ? {hitCoin} : {})};
-    const detail = a.kind === 'chg' || a.kind === 'pnl' ? `目前 ${fmtPct(cur)}` : a.kind === 'share' ? `目前 ${cur.toFixed(2)}%` : a.kind === 'drift' ? `目前 ${symOf(cfg, hitCoin)} 偏離 ${cur.toFixed(2)}%`
+    const detail = a.kind === 'chg' || a.kind === 'pnl' ? `目前 ${fmtPct(cur)}` : a.kind === 'share' || a.kind === 'stable' ? `目前 ${cur.toFixed(2)}%` : a.kind === 'drift' ? `目前 ${symOf(cfg, hitCoin)} 偏離 ${cur.toFixed(2)}%`
       : `目前 ${a.cur === 'USD' ? 'US$' : 'NT$'} ${fmt(cur, cur < 1 ? 8 : 2)}`;
     if(cfg.alertsPush !== false) messages.push(`🔔 ${ALERT_TITLE[a.kind] || '提醒'}：${a.desc || a.id}（${detail}）`);
     state.events.push({at: now, type: 'alert', id: a.id, value: cur});
@@ -162,7 +168,7 @@ export function sanitizeConfig(c){
   const num = v => (isFinite(Number(v)) ? Number(v) : 0);
   const map = m => Object.fromEntries(Object.entries(m && typeof m === 'object' ? m : {}).filter(([k, v])=>/^[a-z0-9-]{1,80}$/.test(k) && isFinite(Number(v))).map(([k, v])=>[k, Number(v)]));
   const str = (v, n = 200) => String(v == null ? '' : v).slice(0, n);
-  const alerts = (Array.isArray(c.alerts) ? c.alerts : []).slice(0, 200).filter(a=>a && a.id && ['total', 'coin', 'drift', 'chg', 'pnl', 'share'].includes(a.kind))
+  const alerts = (Array.isArray(c.alerts) ? c.alerts : []).slice(0, 200).filter(a=>a && a.id && ['total', 'coin', 'drift', 'chg', 'pnl', 'share', 'stable'].includes(a.kind))
     .map(a=>({id: str(a.id, 40), kind: a.kind, coin: a.coin ? str(a.coin, 80) : null, pf: a.pf ? str(a.pf, 40) : null, op: str(a.op, 10), cur: str(a.cur, 5),
               value: num(a.value), armedAt: num(a.armedAt), desc: str(a.desc)}));
   const pfs = (Array.isArray(c.pfs) ? c.pfs : []).slice(0, 50).map(p=>({id: str(p.id, 40), name: str(p.name, 60), hold: map(p.hold), target: map(p.target)}));
@@ -172,6 +178,7 @@ export function sanitizeConfig(c){
   return {alerts, pfs, dca, holdings: map(c.holdings), symbols: Object.fromEntries(Object.entries(c.symbols || {}).slice(0, 500).map(([k, v])=>[str(k, 80), str(v, 15)])),
     cost: {total: num(c.cost && c.cost.total), complete: !!(c.cost && c.cost.complete)},
     push: {tgToken: str(push.tgToken), tgChat: str(push.tgChat, 40), dcHook: str(push.dcHook, 300)},
+    stables: (Array.isArray(c.stables) ? c.stables : []).slice(0, 100).map(x=>str(x, 80)),
     alertsPush: c.alertsPush !== false, daily: {on: !!(c.daily && c.daily.on), hour: num(c.daily && c.daily.hour)},
     tz: Math.max(-720, Math.min(840, num(c.tz))), updatedAt: num(c.updatedAt)};
 }
@@ -254,7 +261,7 @@ export default {
       if(url.pathname === '/config' && req.method === 'POST'){
         const cfg = sanitizeConfig(await req.json());
         await env.CP_KV.put('config', JSON.stringify(cfg));
-        return json({ok: true, alerts: cfg.alerts.length, coins: priceIds(cfg).length});
+        return json({ok: true, v: WORKER_VER, alerts: cfg.alerts.length, coins: priceIds(cfg).length});
       }
       if(url.pathname === '/state' && req.method === 'GET') return json((await env.CP_KV.get('state', 'json')) || {});
       if(url.pathname === '/run' && req.method === 'POST') return json(await runCheck(env));
