@@ -128,26 +128,17 @@ function exportTaxCSV(year){
 }
 
 /* ================= 定期定額排程 ================= */
-function normalizeDcaPlan(x){
-  if(!x || typeof x !== 'object' || !x.coin || !x.pfId) return null;
-  const amount = Number(x.amount);
-  if(!(amount > 0) || !isFinite(amount)) return null;
-  return {id: x.id ? String(x.id) : newPfId(), pfId: String(x.pfId), coin: String(x.coin), amount,
-          day: Math.min(28, Math.max(1, Math.round(Number(x.day) || 1))), feePct: Math.min(10, Math.max(0, Number(x.feePct) || 0)),
-          tag: normalizeTag(x.tag), active: x.active !== false,
-          lastDone: /^\d{4}-\d{2}$/.test(x.lastDone) ? x.lastDone : '', start: /^\d{4}-\d{2}-\d{2}$/.test(x.start) ? x.start : ''};
-}
 let dcaPlans = (loadJSON('dca_plans', []) || []).map(normalizeDcaPlan).filter(Boolean);
-let dcaNotified = loadJSON('dca_notified', {}) || {}; // 計畫 id → 已提醒過的月份
+let dcaNotified = loadJSON('dca_notified', {}) || {}; // 計畫 id → 已提醒過的月份（或扣款日）
 function saveDca(){ saveJSON('dca_plans', dcaPlans); markLocalChange(); }
-function dcaDesc(x){
-  return `每月 ${x.day} 號買 ${coinSymbol(x.coin)} NT$ ${M(fmtMoney(x.amount, 0))}${x.feePct ? `（手續費 ${x.feePct}%）` : ''}`;
+function dcaDesc(x, mask = privacyOn){
+  return `${dcaWhen(x)}買 ${coinSymbol(x.coin)} NT$ ${mask ? MASK : fmtMoney(x.amount, 0)}${x.feePct ? `（手續費 ${x.feePct}%）` : ''}`;
 }
 function renderDca(){
   const p = curPf();
   $('dca-form').hidden = !p;
   const sel = $('dca-coin'), prev = sel.value;
-  sel.innerHTML = p && p.cryptos.length ? p.cryptos.filter(id=>!STABLE_IDS.has(id)).map(id=>`<option value="${esc(id)}">${esc(getCoinDisplayName(id))}</option>`).join('')
+  sel.innerHTML = p && p.cryptos.length ? p.cryptos.map(id=>`<option value="${esc(id)}">${esc(getCoinDisplayName(id))}</option>`).join('')
                                         : '<option value="">（請先新增幣種）</option>';
   if([...sel.options].some(o=>o.value === prev)) sel.value = prev;
   if(!$('dca-start').value) $('dca-start').value = localDateStr();
@@ -158,31 +149,55 @@ function renderDca(){
     const pf = portfolios.find(q=>q.id === x.pfId);
     const due = pf && dcaDue(x, today), next = pf && x.active ? dcaNext(x, today) : null;
     const missed = pf ? dcaMissed(x, today) : [];
-    const missTxt = missed.length ? `<b class="warn">漏掉 ${missed.length} 個月（${missed[0].slice(0, 7)}${missed.length > 1 ? '～' + missed[missed.length - 1].slice(0, 7) : ''}）</b>｜` : '';
+    const missTxt = missed.length ? `<b class="warn">漏掉 ${missed.length} 期（${missed[0]}${missed.length > 1 ? ' ～ ' + missed[missed.length - 1] : ''}）</b>｜` : '';
+    const days = next ? Math.round(dayNum(next) - dayNum(today)) : 0, after = pf && x.active ? dcaUpcoming(x, today, 4).filter(d=>d !== next && d !== due).slice(0, 2) : [];
     const status = !pf ? '<span class="warn">投資組合已刪除</span>' : !x.active ? '<span class="muted">已暫停</span>'
-      : missTxt + (due ? `<b class="warn">${due} 到期，還沒記錄</b>` : `<span class="muted">下次 ${next || '-'}${x.lastDone ? `｜已記錄到 ${x.lastDone}` : ''}</span>`);
+      : missTxt + (due ? `<b class="warn">${due} 到期，還沒記錄</b>` : '')
+      + `<span class="muted">${due ? '｜' : next ? `下次扣款 <b>${next}</b>（週${DCA_WD[new Date(next + 'T00:00:00').getDay()]}，${days === 0 ? '今天' : days === 1 ? '明天' : `還有 ${days} 天`}）${after.length ? '，' : ''}` : ''}${after.length ? `之後 ${after.join('、')}` : ''}${x.lastDone ? `｜已處理到 ${x.lastDone}` : ''}</span>`;
     return `<div class="alert-item${due || missed.length ? ' dca-due' : ''}" data-id="${esc(x.id)}">
       <div>${portfolios.length > 1 && pf ? `「${esc(pf.name)}」` : ''}${esc(dcaDesc(x))}${x.tag ? `<span class="tag-chip">${esc(x.tag)}</span>` : ''}<br><span style="font-size:13px;">${status}</span></div>
       <div class="actions">
-        ${missed.length ? `<button class="btn" data-dca-act="catchup">補記 ${missed.length} 個月</button><button class="btn soft" data-dca-act="skipmissed">略過漏掉的</button>` : ''}
-        ${due ? '<button class="btn" data-dca-act="record">記錄</button><button class="btn soft" data-dca-act="skip">略過本月</button>' : ''}
+        ${missed.length ? `<button class="btn" data-dca-act="catchup">補記 ${missed.length} 期</button><button class="btn soft" data-dca-act="skipmissed">略過漏掉的</button>` : ''}
+        ${due ? '<button class="btn" data-dca-act="record">記錄</button><button class="btn soft" data-dca-act="skip">略過這期</button>' : ''}
         ${pf ? `<button class="btn soft" data-dca-act="toggle">${x.active ? '暫停' : '啟用'}</button>` : ''}
         <button class="btn danger" data-dca-act="del">刪除</button>
       </div></div>`;
   }).join('');
 }
+// 表單的週期設定 → 排程欄位；填錯時回傳 {err}
+function readDcaFreq(){
+  const f = $('dca-freq').value, every = parseInt($('dca-every').value, 10);
+  if(f === 'week' || f === 'week2') return {freq: 'week', every: f === 'week2' ? 2 : 1, wd: Number($('dca-wd').value)};
+  if(f === 'day') return {freq: 'day', every: 1};
+  if(f === 'dayn') return every >= 2 && every <= 365 ? {freq: 'day', every} : {err: '間隔天數請填 2 到 365。'};
+  const days = $('dca-day').value.split(/[^0-9]+/).filter(Boolean).map(Number);
+  if(!days.length || days.some(d=>!(d >= 1 && d <= 31))) return {err: '扣款日請填 1 到 31 號，多個日期用逗號分開（例如 6,16,26）。'};
+  return {freq: 'month', days};
+}
+function updateDcaForm(){
+  const f = $('dca-freq').value;
+  $('dca-day-wrap').hidden = f !== 'month';
+  $('dca-wd').hidden = f !== 'week' && f !== 'week2';
+  $('dca-every-wrap').hidden = f !== 'dayn';
+  const q = readDcaFreq(), el = $('dca-preview');
+  if(q.err){ el.textContent = '⚠ ' + q.err; return; }
+  const today = localDateStr(), amount = parseFloat($('dca-amt').value);
+  const plan = normalizeDcaPlan(Object.assign({pfId: 'x', coin: 'x', amount: amount > 0 ? amount : 1, start: $('dca-start').value || today, active: true}, q));
+  const next = dcaUpcoming(plan, today, 3);
+  el.textContent = `${dcaWhen(plan)}：接下來的扣款日 ${next.join('、')}` + (amount > 0 && !dcaSimple(plan) ? `；平均每月約 NT$ ${M(fmtMoney(dcaPerMonth(plan), 0))}` : '') + (plan.freq === 'month' && plan.days.some(d=>d > 28) ? '（當月沒有這一天時用月底）' : '');
+}
 function addDcaPlan(){
   const p = curPf();
   if(!p) return;
-  const coin = $('dca-coin').value, amount = parseFloat($('dca-amt').value), day = parseInt($('dca-day').value, 10);
+  const coin = $('dca-coin').value, amount = parseFloat($('dca-amt').value), q = readDcaFreq();
   if(!coin){ alert('請先選擇幣種。'); return; }
   if(!(amount > 0)){ alert('請輸入每期金額。'); return; }
-  if(!(day >= 1 && day <= 28)){ alert('扣款日請填 1 到 28 號。'); return; }
+  if(q.err){ alert(q.err); return; }
   const start = $('dca-start').value || localDateStr();
-  const plan = normalizeDcaPlan({pfId: p.id, coin, amount, day, feePct: parseFloat($('dca-fee').value) || 0, tag: $('dca-tag').value, start, active: true});
+  const plan = normalizeDcaPlan(Object.assign({pfId: p.id, coin, amount, feePct: parseFloat($('dca-fee').value) || 0, tag: $('dca-tag').value, start, active: true}, q));
   if(!plan) return;
   // 開始日期之前的月份不算到期
-  if(start > dcaDayOf(plan, start.slice(0, 7))) plan.lastDone = start.slice(0, 7);
+  if(dcaSimple(plan) && start > dcaDayOf(plan, start.slice(0, 7))) plan.lastDone = start.slice(0, 7);
   dcaPlans.push(plan);
   saveDca();
   $('dca-amt').value = '';
@@ -192,10 +207,10 @@ function addDcaPlan(){
 async function recordDca(id){
   const plan = dcaPlans.find(x=>x.id === id), p = plan && portfolios.find(x=>x.id === plan.pfId);
   if(!plan || !p) return;
-  // 先處理漏掉的月份，否則記錄本月後那些月份就不會再提醒
+  // 先處理漏掉的扣款日，否則記錄最近一期後就不會再提醒
   const missed = dcaMissed(plan, localDateStr());
   if(missed.length){
-    if(confirm(`這個排程之前還有 ${missed.length} 個月沒有記錄（${missed[0]} 起），要先用各扣款日的收盤價補記嗎？\n\n按「取消」：略過那些月份，只記錄本月。`)){
+    if(confirm(`這個排程之前還有 ${missed.length} 期沒有記錄（${missed[0]} 起），要先用各扣款日的收盤價補記嗎？\n\n按「取消」：略過那幾期，只記錄最近一期。`)){
       if(!(await recordDcaMissed(id, true))) return;
     }
   }
@@ -216,7 +231,7 @@ async function recordDca(id){
   p.txs.push(...(opening ? [opening] : []), tx);
   applyTxs(p);
   savePortfolios();
-  plan.lastDone = due.slice(0, 7);
+  plan.lastDone = dcaMark(plan, due);
   saveDca();
   removeDcaBanner(id);
   renderAll(lastPrices);
@@ -244,7 +259,7 @@ async function recordDcaMissed(id, quiet = false){
   p.txs.push(...(opening ? [opening] : []), ...ok);
   applyTxs(p);
   savePortfolios();
-  plan.lastDone = dates[dates.length - 1].slice(0, 7);
+  plan.lastDone = dcaMark(plan, dates[dates.length - 1]);
   saveDca();
   if(!quiet){ removeDcaBanner(id); renderAll(lastPrices); renderTxSection(); renderAlertForm(); scheduleFetch(); }
   return true;
@@ -252,8 +267,8 @@ async function recordDcaMissed(id, quiet = false){
 function skipDcaMissed(id){
   const plan = dcaPlans.find(x=>x.id === id);
   const dates = plan ? dcaMissed(plan, localDateStr()) : [];
-  if(!dates.length || !confirm(`略過 ${dates.length} 個沒記錄的月份（${dates[0].slice(0, 7)} 起）？之後不會再提醒這些月份。`)) return;
-  plan.lastDone = dates[dates.length - 1].slice(0, 7);
+  if(!dates.length || !confirm(`略過 ${dates.length} 期沒記錄的定期定額（${dates[0]} 起）？之後不會再提醒這幾期。`)) return;
+  plan.lastDone = dcaMark(plan, dates[dates.length - 1]);
   saveDca();
   if(!dcaDue(plan, localDateStr())) removeDcaBanner(id);
   renderDca();
@@ -262,29 +277,31 @@ function skipDca(id){
   const plan = dcaPlans.find(x=>x.id === id);
   if(!plan) return;
   const missed = dcaMissed(plan, localDateStr());
-  if(missed.length && !confirm(`略過本月也會一起略過之前沒記錄的 ${missed.length} 個月（${missed[0].slice(0, 7)} 起）。確定嗎？\n\n要補記那些月份請按「取消」，再按「補記」。`)) return;
-  plan.lastDone = (dcaDue(plan, localDateStr()) || localDateStr()).slice(0, 7);
+  if(missed.length && !confirm(`略過這期也會一起略過之前沒記錄的 ${missed.length} 期（${missed[0]} 起）。確定嗎？\n\n要補記請按「取消」，再按「補記」。`)) return;
+  plan.lastDone = dcaMark(plan, dcaDue(plan, localDateStr()) || localDateStr());
   saveDca();
   removeDcaBanner(id);
   renderDca();
 }
 function removeDcaBanner(id){ document.querySelectorAll('#alert-banner [data-dca]').forEach(el=>{ if(el.dataset.dca === id) el.remove(); }); }
-// 到期的排程：每個月只跳一次通知（之後在「定期定額排程」裡仍看得到）
+// 到期的排程：每一期只跳一次通知（之後在「定期定額排程」裡仍看得到）
 function checkDcaDue(){
-  const today = localDateStr(), ym = today.slice(0, 7);
+  const today = localDateStr();
   let changed = false;
   for(const x of dcaPlans){
     const p = portfolios.find(q=>q.id === x.pfId);
     const due = p && dcaDue(x, today), missed = p ? dcaMissed(x, today) : [];
-    if((!due && !missed.length) || dcaNotified[x.id] === ym) continue;
-    dcaNotified[x.id] = ym; changed = true;
-    const name = `${portfolios.length > 1 ? `「${p.name}」` : ''}${dcaDesc(x)}`;
-    const msg = due ? `定期定額到期：${name}（${due}）${missed.length ? `，另有 ${missed.length} 個月沒記錄` : ''}`
-                    : `定期定額有 ${missed.length} 個月沒記錄：${name}（${missed[0].slice(0, 7)} 起）`;
+    const key = dcaSimple(x) ? today.slice(0, 7) : due;
+    if((!due && !missed.length) || dcaNotified[x.id] === key) continue;
+    dcaNotified[x.id] = key; changed = true;
+    const text = mask => { const name = `${portfolios.length > 1 ? `「${p.name}」` : ''}${dcaDesc(x, mask)}`;
+      return due ? `定期定額到期：${name}（${due}）${missed.length ? `，另有 ${missed.length} 期沒記錄` : ''}` : `定期定額有 ${missed.length} 期沒記錄：${name}（${missed[0]} 起）`; };
+    const msg = text(privacyOn);
+    removeDcaBanner(x.id); // 上一期的通知還沒關掉時換成新的
     const item = document.createElement('div');
     item.className = 'banner-item';
     item.dataset.dca = x.id;
-    item.innerHTML = `<span style="flex:1;"></span>${due ? '<button class="btn" data-a="record">記錄</button><button class="btn soft" data-a="skip">略過本月</button>'
+    item.innerHTML = `<span style="flex:1;"></span>${due ? '<button class="btn" data-a="record">記錄</button><button class="btn soft" data-a="skip">略過這期</button>'
       : '<button class="btn" data-a="catchup">補記</button><button class="btn soft" data-a="skipmissed">略過</button>'}<button class="btn soft" data-a="close">稍後</button>`;
     item.querySelector('span').textContent = '📅 ' + msg;
     item.addEventListener('click', e=>{
@@ -295,15 +312,17 @@ function checkDcaDue(){
     });
     $('alert-banner').appendChild(item);
     if('Notification' in window && Notification.permission === 'granted'){ try{ new Notification('定期定額提醒', {body: msg}); }catch(e){} }
-    logEvent('dca', msg, {mask: msg.replace(/NT\$ [\d,.]+/g, 'NT$ ' + MASK)});
-    pushRemote(msg);
+    logEvent('dca', text(false), {mask: text(true)});
+    pushRemote(text(pushMasked()), !dcaSimple(x) && !(workerCfg.v >= 3)); // 舊版 Worker 只認得每月一次的排程
   }
   if(changed) saveJSON('dca_notified', dcaNotified);
   if(changed) renderDca();
 }
 
 /* ================= 推播（Telegram／Discord） ================= */
-let pushCfg = Object.assign({tgToken: '', tgChat: '', dcHook: '', alerts: true, daily: false, hour: 21}, loadJSON('push_cfg', {}) || {});
+let pushCfg = Object.assign({tgToken: '', tgChat: '', dcHook: '', alerts: true, daily: false, hour: 21, mask: 'auto'}, loadJSON('push_cfg', {}) || {});
+// 推播要不要把總資產、成本、投入金額換成 ****：auto = 跟著「隱藏金額」
+const pushMasked = (c = pushCfg) => c.mask === 'on' || (c.mask !== 'off' && privacyOn);
 const pushReady = (c = pushCfg) => !!((c.tgToken && c.tgChat) || c.dcHook);
 function renderPushForm(){
   $('push-tg-token').value = pushCfg.tgToken || '';
@@ -311,11 +330,18 @@ function renderPushForm(){
   $('push-dc-hook').value = pushCfg.dcHook || '';
   $('push-alerts').checked = pushCfg.alerts !== false;
   $('push-daily').checked = !!pushCfg.daily;
+  $('push-mask').value = ['on', 'off'].includes(pushCfg.mask) ? pushCfg.mask : 'auto';
+  renderPushMaskNote();
   $('push-hour').innerHTML = Array.from({length: 24}, (_, h)=>`<option value="${h}"${h === Number(pushCfg.hour) ? ' selected' : ''}>${String(h).padStart(2, '0')}:00 後</option>`).join('');
+}
+function renderPushMaskNote(){
+  const c = readPushForm(), hide = pushMasked(c);
+  $('push-mask-note').textContent = hide ? '目前推播會把總資產、損益、均價和定期定額的金額換成 ****，只留百分比。' : `目前推播會包含金額${privacyOn ? '（網頁雖然隱藏了金額，手機通知仍看得到）' : ''}。`;
+  $('push-mask-note').classList.toggle('warn', !hide && privacyOn);
 }
 function readPushForm(){
   return {tgToken: $('push-tg-token').value.trim(), tgChat: $('push-tg-chat').value.trim(), dcHook: $('push-dc-hook').value.trim(),
-          alerts: $('push-alerts').checked, daily: $('push-daily').checked, hour: Number($('push-hour').value) || 0};
+          alerts: $('push-alerts').checked, daily: $('push-daily').checked, hour: Number($('push-hour').value) || 0, mask: $('push-mask').value || 'auto'};
 }
 function pushCfgError(c){
   if(c.tgToken && !/^\d+:[\w-]{20,}$/.test(c.tgToken)) return 'Telegram bot token 格式不對（應該像 123456:ABC-DEF…）';
@@ -364,16 +390,17 @@ async function testPush(){
 }
 // 每日摘要：設定的時間之後、價格完整時送一次
 function pushDailySummary(){
-  if(!pushCfg.daily || !pushReady() || workerPushing()) return;
+  if(!pushCfg.daily || !pushReady() || (workerPushing() && !workerOldMask())) return;
   const today = localDateStr();
   if(localStorage.getItem('push_daily_last') === today || new Date().getHours() < Number(pushCfg.hour)) return;
   const held = allCoinIds().filter(id=>totalQty(id) > 0);
   if(!held.length || held.some(id=>!lastPrices[id] || Date.now() - (lastPrices[id].ts || 0) > 30*60*1000)) return; // 等價格齊全
   const t = computeTotalsAll(lastPrices), chg = totalChg24(lastPrices);
   const top = held.map(id=>({id, v: totalQty(id) * priceOf(lastPrices, id).twd})).sort((a, b)=>b.v - a.v).slice(0, 5);
-  const lines = [`📊 ${today} 資產摘要`, `總資產：NT$ ${fmtMoney(t.twd, 0)}（US$ ${fmtMoney(t.usd, 0)}）`];
+  const hide = pushMasked();
+  const lines = [`📊 ${today} 資產摘要`, hide ? `總資產：${MASK}（已隱藏金額）` : `總資產：NT$ ${fmtMoney(t.twd, 0)}（US$ ${fmtMoney(t.usd, 0)}）`];
   if(chg !== null) lines.push(`24 小時：${fmtPct(chg)}`);
-  if(t.costComplete && t.cost > 0) lines.push(`未實現損益：${fmtSigned(t.twd - t.cost, 0)} TWD（${fmtPct((t.twd - t.cost) / t.cost * 100)}）`);
+  if(t.costComplete && t.cost > 0) lines.push(`未實現損益：${hide ? '' : fmtSigned(t.twd - t.cost, 0) + ' TWD（'}${fmtPct((t.twd - t.cost) / t.cost * 100)}${hide ? '' : '）'}`);
   lines.push('前幾大：' + top.map(x=>`${coinSymbol(x.id)} ${(t.twd > 0 ? x.v / t.twd * 100 : 0).toFixed(1)}%`).join('、'));
   localStorage.setItem('push_daily_last', today);
   logEvent('push', '已送出每日資產摘要');
@@ -388,6 +415,9 @@ let workerCfg = Object.assign({url: '', secret: '', ok: false, lastPush: 0, last
 let workerTimer = null, workerBusy = false;
 const workerOn = () => !!(workerCfg.url && workerCfg.secret);
 const workerPushing = () => workerOn() && workerCfg.ok; // Worker 負責推播
+// 舊版 Worker 不會隱藏金額：要隱藏時，會帶出金額的部分（總資產、均價提醒與每日摘要）改由網頁推播
+const workerOldMask = () => pushMasked() && !(workerCfg.v >= 3);
+const alertSecret = a => a.kind === 'total' || a.tpl === 'cost';
 function saveWorkerState(){ saveJSON('worker_cfg', workerCfg); }
 async function workerCall(path, body){
   const r = await fetch(workerCfg.url.replace(/\/+$/, '') + path, {method: body === undefined ? 'GET' : 'POST',
@@ -398,23 +428,25 @@ async function workerCall(path, body){
   return j;
 }
 function buildWorkerConfig(){
-  const holdings = {};
+  const holdings = {}, hide = pushMasked(), v3 = workerCfg.v >= 3;
   for(const id of allCoinIds()){ const q = totalQty(id); if(q > 0) holdings[id] = q; }
   const driftPfs = new Set(priceAlerts.filter(a=>a.kind === 'drift').map(a=>a.pf));
   const pfs = portfolios.filter(p=>driftPfs.has(p.id)).map(p=>({id: p.id, name: p.name, hold: cleanNumMap(p.holding), target: cleanNumMap(p.target)}));
   const t = computeTotalsAll(lastPrices);
   const ids = new Set([...Object.keys(holdings), ...priceAlerts.map(a=>a.coin).filter(Boolean), ...pfs.flatMap(p=>Object.keys(p.hold)), ...dcaPlans.map(x=>x.coin)]);
   return {
-    alerts: priceAlerts.map(a=>({id: a.id, kind: a.kind, coin: a.coin || null, pf: a.pf || null, op: a.op, cur: a.cur, value: a.value, armedAt: a.armedAt || 0, desc: alertDesc(a)})),
+    mask: hide,
+    alerts: priceAlerts.filter(a=>!(workerOldMask() && alertSecret(a))).map(a=>({id: a.id, kind: a.kind, coin: a.coin || null, pf: a.pf || null, op: a.op, cur: a.cur, value: a.value, armedAt: a.armedAt || 0, desc: alertDesc(a, hide), hide: hide && alertSecret(a)})),
     pfs, holdings, symbols: Object.fromEntries([...ids].map(id=>[id, coinSymbol(id)])),
     cost: {total: Math.round(t.cost), complete: t.costComplete}, stables: Object.keys(holdings).filter(id=>catOf(id) === 'stable'),
     dca: dcaPlans.filter(x=>portfolios.some(p=>p.id === x.pfId)).map(x=>{
       const pf = portfolios.find(p=>p.id === x.pfId);
-      return {id: x.id, coin: x.coin, amount: x.amount, day: x.day, start: x.start, lastDone: x.lastDone, active: x.active,
-              desc: `${portfolios.length > 1 ? `「${pf.name}」` : ''}每月 ${x.day} 號買 ${coinSymbol(x.coin)} NT$ ${fmtMoney(x.amount, 0)}`};
+      return {id: x.id, coin: x.coin, amount: x.amount, day: x.day, start: x.start, lastDone: x.lastDone, active: x.active && (dcaSimple(x) || v3),
+              ...(dcaSimple(x) ? {} : {freq: x.freq, days: x.days, wd: x.wd, every: x.every}),
+              desc: `${portfolios.length > 1 ? `「${pf.name}」` : ''}${dcaDesc(x, hide)}`};
     }),
     push: {tgToken: pushCfg.tgToken, tgChat: pushCfg.tgChat, dcHook: pushCfg.dcHook},
-    alertsPush: pushCfg.alerts !== false, daily: {on: !!pushCfg.daily, hour: Number(pushCfg.hour) || 0},
+    alertsPush: pushCfg.alerts !== false, daily: {on: !!pushCfg.daily && !workerOldMask(), hour: Number(pushCfg.hour) || 0},
     tz: -new Date().getTimezoneOffset()
   };
 }
@@ -480,6 +512,7 @@ function renderWorkerStatus(msg){
   if(!workerOn()){ el.textContent = '未設定：提醒只在網頁開著時檢查。'; return; }
   const parts = [workerCfg.ok ? '✅ 已啟用：由 Worker 負責推播提醒、定期定額與每日摘要。' : `⚠ 還沒同步成功${workerCfg.err ? '（' + workerCfg.err + '）' : ''}，網頁會自己推播。`];
   if(workerCfg.lastRun) parts.push(`Worker 上次檢查：${fmtTime(workerCfg.lastRun)}`);
+  if(workerCfg.ok && !(workerCfg.v >= 3) && (pushMasked() || dcaPlans.some(x=>x.active && !dcaSimple(x)))) parts.push('⚠ Worker 是舊版，不支援「推播隱藏金額」和每月一次以外的定期定額；相關通知先由網頁推播（網頁要開著）。更新步驟見 README');
   if(workerCfg.lastError) parts.push(`⚠ Worker 錯誤：${workerCfg.lastError}`);
   el.textContent = parts.join('｜');
 }
@@ -531,8 +564,8 @@ function renderReportForm(){
   if(ys.includes(prev)) sel.value = prev;
 }
 // 報表 HTML（獨立頁面，含列印樣式）
-function annualReportHtml(year){
-  const y = String(year), money = v => fmtMoney(v, 0), signed = v => fmtSigned(v, 0);
+function annualReportHtml(year, mask = false){
+  const y = String(year), money = v => mask ? MASK : fmtMoney(v, 0), signed = v => mask ? MASK : fmtSigned(v, 0);
   const sum = annualSummary(portfolios.map(p=>({txs: p.txs})), y, costMethod, rewardBasis);
   const tax = taxYearReport(taxItems(), y);
   const hist = getHistory(), vp = yearValuePoints(hist, y), rate = fxState.rate || FX_DEFAULT;
@@ -553,7 +586,7 @@ function annualReportHtml(year){
   }
   const T = sum.total;
   const coinRows = sum.coins.map(c=>`<tr><td>${esc(coinSymbol(c.coin))}</td><td>${c.txCount}</td><td>${money(c.invested)}</td><td>${money(c.proceeds)}</td>
-    <td class="${c.realized > 0 ? 'up' : c.realized < 0 ? 'down' : ''}">${signed(c.realized)}</td><td>${money(c.income)}</td><td>${fmtQty(+c.endQty.toPrecision(10))}</td><td>${money(c.endCost)}</td></tr>`).join('');
+    <td class="${c.realized > 0 ? 'up' : c.realized < 0 ? 'down' : ''}">${signed(c.realized)}</td><td>${money(c.income)}</td><td>${mask ? MASK : fmtQty(+c.endQty.toPrecision(10))}</td><td>${money(c.endCost)}</td></tr>`).join('');
   const reg = r => tax.sum[r];
   const taxRow = (r, label) => reg(r).count || reg(r).rewards ? `<tr><th>${label}</th><td>${reg(r).count} 筆</td><td>${money(reg(r).proceeds)}</td><td>${money(reg(r).cost)}</td><td>${signed(reg(r).net)}</td><td>${money(reg(r).income)}${reg(r).noValue ? `（${reg(r).noValue} 筆無市價）` : ''}</td></tr>` : '';
   return `<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8"><title>${y} 年度加密資產報表</title>
@@ -562,7 +595,7 @@ table{border-collapse:collapse;width:100%;margin:6px 0}th,td{border:1px solid #d
 .muted{color:#777;font-size:12px}.up{color:#0a7d32}.down{color:#c62828}.kv{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px}.kv div{border:1px solid #ddd;padding:8px;border-radius:6px}.kv b{display:block;font-size:17px;margin-top:2px}
 .noprint{margin-bottom:14px}@media print{.noprint{display:none}body{margin:0}h2{break-after:avoid}tr{break-inside:avoid}}</style></head><body>
 <div class="noprint"><button onclick="print()">列印／另存為 PDF</button></div>
-<h1>${y} 年度加密資產報表</h1><div class="muted">產生於 ${fmtTime(Date.now())}｜${portfolios.length} 個投資組合合計｜成本計算：${COST_METHODS[costMethod]}｜收益成本：${REWARD_BASES[rewardBasis]}｜金額單位：新台幣</div>
+<h1>${y} 年度加密資產報表</h1><div class="muted">產生於 ${fmtTime(Date.now())}｜${portfolios.length} 個投資組合合計｜成本計算：${COST_METHODS[costMethod]}｜收益成本：${REWARD_BASES[rewardBasis]}｜金額單位：新台幣${mask ? '｜已隱藏金額與數量，只保留百分比' : ''}</div>
 <h2>摘要</h2><div class="kv"><div>當年投入<b>NT$ ${money(T.invested)}</b></div><div>賣出收入<b>NT$ ${money(T.proceeds)}</b></div>
 <div>已實現損益<b class="${T.realized >= 0 ? 'up' : 'down'}">${signed(T.realized)}</b></div><div>收益所得（有市價的）<b>NT$ ${money(T.income)}</b></div>
 <div>交易手續費（賣出）<b>NT$ ${money(T.fee)}</b></div><div>年末持倉成本<b>NT$ ${money(T.endCost)}</b></div></div>
@@ -575,9 +608,10 @@ ${taxRow('overseas', '境外（海外所得）') + taxRow('domestic', '境內') 
 </body></html>`;
 }
 function openAnnualReport(){
-  const y = $('report-year').value;
+  const y = $('report-year').value, mask = $('report-mask').checked;
   if(!y) return;
+  if(!mask && !okToReveal('報表')) return;
   const w = window.open('', '_blank');
-  if(!w){ downloadBlob(`crypto_report_${y}.html`, new Blob([annualReportHtml(y)], {type: 'text/html'})); return; } // 被擋彈出視窗時改成下載
-  w.document.open(); w.document.write(annualReportHtml(y)); w.document.close();
+  if(!w){ downloadBlob(`crypto_report_${y}.html`, new Blob([annualReportHtml(y, mask)], {type: 'text/html'})); return; } // 被擋彈出視窗時改成下載
+  w.document.open(); w.document.write(annualReportHtml(y, mask)); w.document.close();
 }

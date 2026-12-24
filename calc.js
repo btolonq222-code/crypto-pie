@@ -629,7 +629,7 @@ function parseGenericCsv(header, rows, map){
     const key = r.join('\u0001'); seen[key] = (seen[key] || 0) + 1; // 完全相同的列用出現次數區分
     recs.push({src: 'csv:' + key.slice(0, 300) + '#' + seen[key], time, date: time.slice(0, 10), sym, side, qty,
                priceUsd: price, feeUsd: side === 'buy' || side === 'sell' || side === 'in' ? fee : 0, twd,
-               kind: side === 'in' || side === 'out' ? 'transfer' : side === 'reward' ? 'reward' : undefined, ex: 'CSV'});
+               kind: side === 'in' || side === 'out' ? 'transfer' : side === 'reward' ? 'reward' : undefined, ex: map.preset ? map.preset.split(' ')[0] : 'CSV'});
   }
   return {recs, sk, otherTypes};
 }
@@ -883,29 +883,73 @@ function backtestRebalance(px, dates, weights, opts = {}){
 
 /* ================= 定期定額排程 ================= */
 // plan = {id, pfId, coin, amount（每期台幣）, day（每月幾號，1–28）, feePct, active, lastDone:'YYYY-MM', start:'YYYY-MM-DD'}
+// 其他週期另外有 freq：
+//   沒有 freq            每月 day 號（舊格式，lastDone 記到月）
+//   freq:'month', days   每月多個日期或 29–31 號（超過當月天數就用月底）
+//   freq:'week', wd, every  每 every 週的星期 wd（0 = 週日），從開始日期之後的第一個星期 wd 起算
+//   freq:'day', every    從開始日期起每 every 天
+// 這三種的 lastDone 記到日（YYYY-MM-DD）。worker/crypto-pie-worker.mjs 有同一份邏輯，要一起改。
+const DCA_WD = '日一二三四五六';
+const dcaSimple = plan => !plan.freq;
+const dcaMark = (plan, date) => dcaSimple(plan) ? date.slice(0, 7) : date; // 記到哪一期（寫進 lastDone）
+const dayNum = d => Date.parse(d + 'T00:00:00Z') / 864e5;
+const numDay = n => new Date(n * 864e5).toISOString().slice(0, 10);
 function dcaDayOf(plan, ym){ return `${ym}-${String(Math.min(28, Math.max(1, Math.round(Number(plan.day) || 1)))).padStart(2, '0')}`; }
-// 今天到期（本月的扣款日已到、本月還沒處理）時回傳本月的扣款日期，否則 null
+function nextYm(ym){ const [y, m] = ym.split('-').map(Number); return m === 12 ? `${y + 1}-01` : `${y}-${String(m + 1).padStart(2, '0')}`; }
+// from ～ to（含）之間、開始日期以後的扣款日（有 freq 的排程用）
+function dcaOccur(plan, from, to){
+  if(plan.start && plan.start > from) from = plan.start;
+  const out = [];
+  if(plan.freq === 'month'){
+    for(let ym = from.slice(0, 7); ym <= to.slice(0, 7); ym = nextYm(ym)){
+      const last = new Date(Date.UTC(Number(ym.slice(0, 4)), Number(ym.slice(5)), 0)).getUTCDate();
+      for(const d of new Set((plan.days || []).map(x=>Math.min(x, last)))){ const k = `${ym}-${String(d).padStart(2, '0')}`; if(k >= from && k <= to) out.push(k); }
+    }
+    return out.sort();
+  }
+  let a = dayNum(plan.start || '2024-01-01');
+  const step = (plan.freq === 'week' ? 7 : 1) * Math.max(1, plan.every || 1);
+  if(plan.freq === 'week') a += (((plan.wd || 0) - new Date(a * 864e5).getUTCDay()) % 7 + 7) % 7;
+  const f = dayNum(from), t = dayNum(to);
+  for(let n = f <= a ? a : a + Math.ceil((f - a) / step) * step; n <= t; n += step) out.push(numDay(n));
+  return out;
+}
+// 有 freq 的排程：今天以前（含）還沒處理的扣款日，最多往回看 3 年
+function dcaPending(plan, today){
+  if(!plan || !plan.active || !(plan.amount > 0)) return [];
+  const done = plan.lastDone ? (plan.lastDone.length === 7 ? plan.lastDone + '-31' : plan.lastDone) : '';
+  const l = dcaOccur(plan, numDay(dayNum(today) - 1100), today).filter(d=>d > done);
+  return done || plan.start ? l : l.slice(-1); // 不知道從哪天開始時，只看最近一期
+}
+// 到期、還沒處理的扣款日（每月一次的排程只看本月，其他週期是最近一期），沒有時回傳 null
 function dcaDue(plan, today){
   if(!plan || !plan.active || !(plan.amount > 0)) return null;
+  if(!dcaSimple(plan)) return dcaPending(plan, today).pop() || null;
   const ym = today.slice(0, 7), due = dcaDayOf(plan, ym);
   if((plan.lastDone || '') >= ym || today < due || (plan.start && due < plan.start)) return null;
   return due;
 }
-// 下一次扣款日（已到期未處理時就是本月的扣款日）
-function nextYm(ym){ const [y, m] = ym.split('-').map(Number); return m === 12 ? `${y + 1}-01` : `${y}-${String(m + 1).padStart(2, '0')}`; }
-function dcaNext(plan, today){
-  const due = dcaDue(plan, today);
-  if(due) return due;
-  let ym = today.slice(0, 7);
-  for(let i = 0; i < 60; i++, ym = nextYm(ym)){
-    const d = dcaDayOf(plan, ym);
-    if(d >= today && (plan.lastDone || '') < ym && (!plan.start || d >= plan.start)) return d;
+// 今天起（含）的下 n 個扣款日，不含已經處理的
+function dcaUpcoming(plan, today, n = 3){
+  if(!dcaSimple(plan)){
+    const span = plan.freq === 'month' ? 31 : (plan.freq === 'week' ? 7 : 1) * Math.max(1, plan.every || 1);
+    const from = plan.start > today ? plan.start : today;
+    return dcaOccur(plan, from, numDay(dayNum(from) + span * (n + 2))).filter(d=>d > (plan.lastDone || '')).slice(0, n);
   }
-  return null;
+  const out = [];
+  let ym = plan.start && plan.start > today ? plan.start.slice(0, 7) : today.slice(0, 7);
+  for(let i = 0; i < 60 && out.length < n; i++, ym = nextYm(ym)){
+    const d = dcaDayOf(plan, ym);
+    if(d >= today && (plan.lastDone || '') < ym && (!plan.start || d >= plan.start)) out.push(d);
+  }
+  return out;
 }
-// 本月以前還沒處理的月份（例如好幾個月沒開網頁）：回傳各月扣款日，最多 36 個月；沒有 lastDone 也沒有 start 時無法判斷，回傳空陣列
+// 下一次扣款日（已到期未處理時就是到期的那一天）
+function dcaNext(plan, today){ return dcaDue(plan, today) || dcaUpcoming(plan, today, 1)[0] || null; }
+// 更早以前還沒處理的扣款日（例如好幾個月沒開網頁）。每月一次的最多 36 個月；沒有 lastDone 也沒有 start 時無法判斷，回傳空陣列
 function dcaMissed(plan, today){
   if(!plan || !plan.active || !(plan.amount > 0)) return [];
+  if(!dcaSimple(plan)) return dcaPending(plan, today).slice(0, -1);
   const cur = today.slice(0, 7), out = [];
   let ym = plan.lastDone ? nextYm(plan.lastDone) : plan.start ? plan.start.slice(0, 7) : cur;
   for(let i = 0; i < 36 && ym < cur; i++, ym = nextYm(ym)){
@@ -913,6 +957,37 @@ function dcaMissed(plan, today){
     if(!plan.start || d >= plan.start) out.push(d);
   }
   return out;
+}
+// 週期的文字說明：每月 5 號、每月 6、16、26 號、每週三、每 2 週的週三、每天、每 10 天
+function dcaWhen(plan){
+  const n = Math.max(1, plan.every || 1);
+  if(plan.freq === 'month') return `每月 ${plan.days.join('、')} 號`;
+  if(plan.freq === 'week') return n === 1 ? `每週${DCA_WD[plan.wd]}` : `每 ${n} 週的週${DCA_WD[plan.wd]}`;
+  if(plan.freq === 'day') return n === 1 ? '每天' : `每 ${n} 天`;
+  return `每月 ${plan.day} 號`;
+}
+// 平均每月投入多少（一年 365.25 天）
+function dcaPerMonth(plan){
+  const n = Math.max(1, plan.every || 1), perDay = 365.25 / 12;
+  return plan.amount * (plan.freq === 'month' ? plan.days.length : plan.freq === 'week' ? perDay / 7 / n : plan.freq === 'day' ? perDay / n : 1);
+}
+function normalizeDcaPlan(x){
+  if(!x || typeof x !== 'object' || !x.coin || !x.pfId) return null;
+  const amount = Number(x.amount);
+  if(!(amount > 0) || !isFinite(amount)) return null;
+  const int = (v, lo, hi) => Math.min(hi, Math.max(lo, Math.round(Number(v) || lo)));
+  const plan = {id: x.id ? String(x.id) : newPfId(), pfId: String(x.pfId), coin: String(x.coin), amount,
+          day: int(x.day, 1, 28), feePct: Math.min(10, Math.max(0, Number(x.feePct) || 0)),
+          tag: normalizeTag(x.tag), active: x.active !== false, lastDone: '', start: /^\d{4}-\d{2}-\d{2}$/.test(x.start) ? x.start : ''};
+  if(x.freq === 'week'){ plan.freq = 'week'; plan.wd = int(x.wd, 0, 6); plan.every = int(x.every, 1, 12); }
+  else if(x.freq === 'day'){ plan.freq = 'day'; plan.every = int(x.every, 1, 365); }
+  else if(x.freq === 'month' && Array.isArray(x.days)){
+    const days = [...new Set(x.days.map(Number).filter(d=>d >= 1 && d <= 31).map(Math.round))].sort((a, b)=>a - b);
+    if(days.length > 1 || days[0] > 28){ plan.freq = 'month'; plan.days = days; }
+    else if(days.length) plan.day = days[0]; // 每月一次、1–28 號：維持原本的格式
+  }
+  if((plan.freq ? /^\d{4}-\d{2}(-\d{2})?$/ : /^\d{4}-\d{2}$/).test(x.lastDone)) plan.lastDone = x.lastDone;
+  return plan;
 }
 // 用目前台幣價格換成數量（手續費從投入金額裡扣）
 function dcaTx(plan, price, date){
@@ -1152,4 +1227,62 @@ function stableShare(holdings, twdOf, isStable){
     tot += v; if(isStable(id)) st += v;
   }
   return tot > 0 ? st / tot * 100 : null;
+}
+
+/* ================= 交易來源、篩選與疑似重複 ================= */
+// 來源由匯入代碼（src）或系統自動加的備註推得，不另外存欄位
+const TX_SOURCES = {manual: '手動輸入', okx: 'OKX 匯入', max: 'MAX 匯入', binance: 'Binance 匯入', csv: 'CSV 匯入', dca: '定期定額', opening: '期初／對帳'};
+function srcFamily(src){
+  const k = String(src || '').split(':')[0];
+  return {okx: 'okx', 'okx-bill': 'okx', max: 'max', binance: 'binance', bnstmt: 'binance', csv: 'csv'}[k] || '';
+}
+function txSource(t){
+  const f = srcFamily(t.src);
+  if(f) return f;
+  const n = t.note || '';
+  return n.startsWith('期初持倉') || n === '對帳調整' ? 'opening' : n === '定期定額' ? 'dca' : 'manual';
+}
+// list = [{t, pf}]；q = {pick:'all'|幣種ID|'tag:標籤', type, src, from, to, text}
+// text 可以打多個詞（空白分開），全部都要符合；nameOf(coin) 回傳幣種的名稱與代號
+function filterTxs(list, q, nameOf = id=>id){
+  const words = String(q.text || '').toLowerCase().split(/\s+/).filter(Boolean), pick = q.pick || 'all';
+  return list.filter(({t, pf})=>{
+    if(pick !== 'all' && (pick.startsWith('tag:') ? t.tag !== pick.slice(4) : t.coin !== pick)) return false;
+    if(q.type === 'swap' ? !t.link : q.type && t.type !== q.type) return false;
+    if(q.src && txSource(t) !== q.src) return false;
+    if((q.from && t.date < q.from) || (q.to && t.date > q.to)) return false;
+    if(!words.length) return true;
+    const hay = [t.date, txTypeOf(t).label, t.link ? '兌換' : '', nameOf(t.coin), t.coin, t.note, t.tag, TX_SOURCES[txSource(t)], pf && pf.name].filter(Boolean).join(' ').toLowerCase();
+    return words.every(w=>hay.includes(w));
+  });
+}
+// 匯入前找出可能已經記過的紀錄（例如之前手動輸入、或用另一種檔案匯入）
+// recs = [{src, date, coin, side, qty, price（TWD，可為 0）}]，txs = 現有交易，fileSrcs = 檔案裡所有紀錄的 src
+// 同幣種、同類型、數量差 0.5% 以內、單價差 10% 以內：先比同一天，再比「同一天多筆合計」，最後比前後一天（時區差異）
+// 每筆現有交易最多對應一次。回傳 Map：src → 對應到的交易
+function findSimilarTxs(recs, txs, fileSrcs = new Set()){
+  const out = new Map(), used = new Set();
+  const near = (a, b, r) => Math.abs(a - b) <= Math.max(Math.abs(a), Math.abs(b)) * r;
+  const pool = new Map(); // 幣種|類型 → 交易
+  for(const t of txs){
+    if(txSource(t) === 'opening') continue;
+    if(t.src && t.src.split('|').some(x=>fileSrcs.has(x))) continue; // 檔案裡已經有它本人
+    const k = t.coin + '|' + t.type;
+    if(pool.has(k)) pool.get(k).push(t); else pool.set(k, [t]);
+  }
+  // 同一家交易所、不同訂單編號：一定是不同的交易（自訂 CSV 沒有編號，仍要比）
+  const other = (r, t) => { const f = srcFamily(r.src); return f === 'csv' || !f || f !== srcFamily(t.src); };
+  const match = (r, qty, price, ok) => (pool.get(r.coin + '|' + r.side) || []).find(t=>!used.has(t) && ok(t) && other(r, t) && near(t.qty, qty, 0.005) && (!(price > 0) || !(t.price > 0) || near(t.price, price, 0.1)));
+  const left = () => recs.filter(r=>!out.has(r.src));
+  for(const r of recs){ const t = match(r, r.qty, r.price, x=>x.date === r.date); if(t){ out.set(r.src, t); used.add(t); } }
+  const groups = {};
+  for(const r of left()) (groups[r.date + '|' + r.coin + '|' + r.side] = groups[r.date + '|' + r.coin + '|' + r.side] || []).push(r);
+  for(const g of Object.values(groups)){
+    if(g.length < 2) continue;
+    const qty = g.reduce((s, r)=>s + r.qty, 0), val = g.reduce((s, r)=>s + r.qty * r.price, 0);
+    const t = match(g[0], qty, val / qty, x=>x.date === g[0].date);
+    if(t){ used.add(t); g.forEach(r=>out.set(r.src, t)); }
+  }
+  for(const r of left()){ const t = match(r, r.qty, r.price, x=>Math.abs(dayNum(x.date) - dayNum(r.date)) === 1); if(t){ out.set(r.src, t); used.add(t); } }
+  return out;
 }

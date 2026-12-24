@@ -3,6 +3,8 @@
 
 /* ================= KPI 與資料健康度 ================= */
 // 內容沒變就不重畫，避免每分鐘刷新時打斷鍵盤焦點
+// 隱藏金額時，產生含有實際金額的檔案或文字之前先問一次
+function okToReveal(what){ return !privacyOn || confirm(`目前是「隱藏金額」模式，但這份${what}會包含實際的金額與數量。要繼續嗎？`); }
 function setHtml(el, html){ if(el._html !== html){ el._html = html; el.innerHTML = html; } }
 function viewChg24(view){
   const rows = view.rows.filter(r=>r.vTWD > 0 && r.chg24 !== null && r.chg24 > -100);
@@ -91,7 +93,7 @@ function renderTableTools(){
 }
 // 進入編輯模式並把焦點放到指定的幣與欄位（coin 省略時用第一列）
 function editTable(coin, field){
-  if(mainTab !== 'assets' && mainTab !== 'all') setTab('assets');
+  if(!tabOn('assets')) setTab('assets');
   if(field !== 'target' && privacyOn) togglePrivacy(); // 隱藏金額時數量、均價不能編輯
   setTableEdit(true);
   const inp = [...document.querySelectorAll(`#asset-table [data-field="${field}"]`)].find(x=>!coin || x.closest('tr').dataset.coin === coin);
@@ -162,7 +164,7 @@ function openOpening(){
   const h = getHistory(), today = localDateStr();
   openingState = {pfId: p.id, step: 'form', date: h.length && h[0].date < today ? h[0].date : today,
     vals: Object.fromEntries(openingCoins(p).map(id=>[id, p.cost[id] > 0 ? String(cleanNum(p.cost[id], 'cost')) : '']))};
-  if(mainTab !== 'assets' && mainTab !== 'all') setTab('assets');
+  if(!tabOn('assets')) setTab('assets');
   renderOpening();
   $('opening-panel').scrollIntoView({block: 'start'});
 }
@@ -378,7 +380,39 @@ function renderSyncOverview(){
 }
 
 /* ================= 初始化（initApp 呼叫） ================= */
+/* ================= 目錄（原本的「全部」分頁） ================= */
+// 依畫面上的標題產生：各分頁的 h4、[data-toc] 和可展開區塊；目前隱藏的項目不列
+const tocLabel = el => el.dataset.toc || [...(el.tagName === 'DETAILS' ? el.querySelector('summary') : el).childNodes].filter(n=>n.nodeType === 3).map(n=>n.textContent).join('').trim();
+function tocItems(tab){
+  const pane = $('pane-' + tab);
+  return [...pane.querySelectorAll('h4, [data-toc], details')].filter(el=>{
+    for(let x = el; x && x !== pane; x = x.parentElement) if(x.hidden) return false;
+    return !!tocLabel(el);
+  });
+}
+function renderToc(){
+  const tabs = TABS.filter(t=>t !== 'all');
+  $('toc').innerHTML = `<div class="hist-head"><h4>目錄</h4><button class="btn soft" data-toc-all aria-pressed="${allOpen}">${allOpen ? '收起，只看目錄' : '把所有內容攤開成一頁'}</button></div>
+    <div class="toc-grid">${tabs.map(t=>`<div class="section-box"><button class="toc-tab" data-toc-tab="${t}">${esc(document.querySelector(`#main-tabs [data-tab="${t}"]`).firstChild.textContent)}</button>
+      <ul>${tocItems(t).map((el, i)=>`<li><button data-toc-tab="${t}" data-toc-i="${i}">${esc(tocLabel(el))}</button></li>`).join('')}</ul></div>`).join('')}
+      <div class="section-box"><button class="toc-tab" data-toc-set="1">設定／備份</button><ul><li><button data-toc-set="1">價格來源、投資組合、匯入匯出、自動備份</button></li><li><button data-toc-set="sync">雲端同步</button></li></ul></div></div>`;
+}
+function onTocClick(e){
+  const b = e.target.closest('button');
+  if(!b) return;
+  if('tocAll' in b.dataset){ allOpen = !allOpen; setTab('all'); return; }
+  if(b.dataset.tocSet){ toggleSettings(true, b.dataset.tocSet === 'sync' ? 'sync' : undefined); $('settings-panel').scrollIntoView({block: 'start'}); return; }
+  const tab = b.dataset.tocTab, el = b.dataset.tocI === undefined ? null : tocItems(tab)[b.dataset.tocI];
+  if(!allOpen) setTab(tab, true);
+  for(let x = el; x; x = x.parentElement) if(x.tagName === 'DETAILS') x.open = true;
+  const to = el || $('pane-' + tab);
+  to.scrollIntoView({block: 'start'});
+  $('pane-' + tab).focus({preventScroll: true});
+}
+
 function initOverview(){
+  $('toc').addEventListener('click', onTocClick);
+  $('toc-back').addEventListener('click', ()=>$('toc').scrollIntoView({block: 'start'}));
   $('health-card').addEventListener('click', onHealthClick);
   $('opening-panel').addEventListener('input', onOpeningInput);
   $('opening-panel').addEventListener('click', onOpeningClick);

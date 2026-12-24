@@ -25,3 +25,7 @@ jobs:
         run: node tests/browser-decision.js
         env:
           BROWSER: /usr/bin/google-chrome
+      - name: 瀏覽器測試：交易搜尋與匯入、定期定額、K 線、隱私、目錄、手機版（離線）
+        run: node tests/browser-extend.js
+        env:
+          BROWSER: /usr/bin/google-chrome

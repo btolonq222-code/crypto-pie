@@ -26,10 +26,34 @@ export function localParts(now, tz = 480){
   const d = new Date(now + tz * 60000);
   return {date: d.toISOString().slice(0, 10), ym: d.toISOString().slice(0, 7), hour: d.getUTCHours()};
 }
+const dayNum = d => Date.parse(d + 'T00:00:00Z') / 864e5, numDay = n => new Date(n * 864e5).toISOString().slice(0, 10);
+const nextYm = ym => { const [y, m] = ym.split('-').map(Number); return m === 12 ? `${y + 1}-01` : `${y}-${String(m + 1).padStart(2, '0')}`; };
+// 和網頁 calc.js 的 dcaOccur 相同：每月多日、每幾週、每幾天的排程在 from ～ to 之間的扣款日
+export function dcaOccur(plan, from, to){
+  if(plan.start && plan.start > from) from = plan.start;
+  const out = [];
+  if(plan.freq === 'month'){
+    for(let ym = from.slice(0, 7); ym <= to.slice(0, 7); ym = nextYm(ym)){
+      const last = new Date(Date.UTC(Number(ym.slice(0, 4)), Number(ym.slice(5)), 0)).getUTCDate();
+      for(const d of new Set((plan.days || []).map(x=>Math.min(x, last)))){ const k = `${ym}-${String(d).padStart(2, '0')}`; if(k >= from && k <= to) out.push(k); }
+    }
+    return out.sort();
+  }
+  let a = dayNum(plan.start || '2024-01-01');
+  const step = (plan.freq === 'week' ? 7 : 1) * Math.max(1, plan.every || 1);
+  if(plan.freq === 'week') a += (((plan.wd || 0) - new Date(a * 864e5).getUTCDay()) % 7 + 7) % 7;
+  const f = dayNum(from), t = dayNum(to);
+  for(let n = f <= a ? a : a + Math.ceil((f - a) / step) * step; n <= t; n += step) out.push(numDay(n));
+  return out;
+}
 export function dcaDayOf(plan, ym){ return `${ym}-${String(Math.min(28, Math.max(1, Math.round(Number(plan.day) || 1)))).padStart(2, '0')}`; }
-// 和網頁 calc.js 的 dcaDue 相同：本月扣款日已到、本月還沒處理時回傳扣款日
+// 和網頁 calc.js 的 dcaDue 相同：扣款日已到、還沒處理時回傳扣款日（每月一次的只看本月，其他週期是最近一期）
 export function dcaDue(plan, today){
   if(!plan || !plan.active || !(plan.amount > 0)) return null;
+  if(plan.freq){
+    const done = plan.lastDone ? (plan.lastDone.length === 7 ? plan.lastDone + '-31' : plan.lastDone) : '';
+    return dcaOccur(plan, numDay(dayNum(today) - 1100), today).filter(d=>d > done).pop() || null;
+  }
   const ym = today.slice(0, 7), due = dcaDayOf(plan, ym);
   if((plan.lastDone || '') >= ym || today < due || (plan.start && due < plan.start)) return null;
   return due;
@@ -75,7 +99,8 @@ const fmtPct = v => (v > 0 ? '+' : '') + v.toFixed(2) + '%';
 const symOf = (cfg, id) => (cfg.symbols && cfg.symbols[id]) || String(id || '').toUpperCase();
 const ALERT_TITLE = {drift: '配置提醒', share: '配置提醒', stable: '配置提醒', chg: '漲跌提醒', pnl: '損益提醒', total: '價格提醒', coin: '價格提醒'};
 
-export const WORKER_VER = 2; // 2：支援「穩定幣占比」提醒。網頁依此判斷舊版 Worker 要不要改由網頁推播
+// 2：支援「穩定幣占比」提醒；3：支援推播隱藏金額（mask）與每月一次以外的定期定額。網頁依此判斷舊版 Worker 要不要改由網頁推播
+export const WORKER_VER = 3;
 
 // 檢查一次：回傳 {messages, state}（state 是新的物件，不改動傳入的）
 export function evaluate(cfg, prices, oldState, now){
@@ -117,7 +142,7 @@ export function evaluate(cfg, prices, oldState, now){
     state.fired[a.id] = {at: now, value: cur, ...(hitCoin ? {hitCoin} : {})};
     const detail = a.kind === 'chg' || a.kind === 'pnl' ? `目前 ${fmtPct(cur)}` : a.kind === 'share' || a.kind === 'stable' ? `目前 ${cur.toFixed(2)}%` : a.kind === 'drift' ? `目前 ${symOf(cfg, hitCoin)} 偏離 ${cur.toFixed(2)}%`
       : `目前 ${a.cur === 'USD' ? 'US$' : 'NT$'} ${fmt(cur, cur < 1 ? 8 : 2)}`;
-    if(cfg.alertsPush !== false) messages.push(`🔔 ${ALERT_TITLE[a.kind] || '提醒'}：${a.desc || a.id}（${detail}）`);
+    if(cfg.alertsPush !== false) messages.push(`🔔 ${ALERT_TITLE[a.kind] || '提醒'}：${a.desc || a.id}${a.hide ? '' : `（${detail}）`}`); // hide：會透露總資產或均價，只說條件
     state.events.push({at: now, type: 'alert', id: a.id, value: cur});
   }
   for(const id of Object.keys(state.fired)) if(!alertIds.has(id)) delete state.fired[id]; // 已刪除的提醒
@@ -125,18 +150,19 @@ export function evaluate(cfg, prices, oldState, now){
   const L = localParts(now, cfg.tz);
   for(const plan of cfg.dca || []){
     const due = dcaDue(plan, L.date);
-    if(!due || state.dca[plan.id] === L.ym) continue;
-    state.dca[plan.id] = L.ym;
+    const key = plan.freq ? due : L.ym;
+    if(!due || state.dca[plan.id] === key) continue;
+    state.dca[plan.id] = key;
     if(cfg.alertsPush !== false) messages.push(`🔔 定期定額到期：${plan.desc || symOf(cfg, plan.coin)}（${due}），記得到網頁記錄。`);
     state.events.push({at: now, type: 'dca', id: plan.id});
   }
   if(cfg.daily && cfg.daily.on && L.hour >= Number(cfg.daily.hour || 0) && state.dailyLast !== L.date && tot.complete && tot.twd > 0){
     state.dailyLast = L.date;
-    const lines = [`📊 ${L.date} 資產摘要`, `總資產：NT$ ${fmt(tot.twd, 0)}（US$ ${fmt(tot.usd, 0)}）`];
+    const lines = [`📊 ${L.date} 資產摘要`, cfg.mask ? '總資產：****（已隱藏金額）' : `總資產：NT$ ${fmt(tot.twd, 0)}（US$ ${fmt(tot.usd, 0)}）`];
     if(tot.chg24 !== null) lines.push(`24 小時：${fmtPct(tot.chg24)}`);
     if(cfg.cost && cfg.cost.complete && cfg.cost.total > 0){
       const pnl = tot.twd - cfg.cost.total;
-      lines.push(`未實現損益：${pnl >= 0 ? '+' : ''}${fmt(pnl, 0)} TWD（${fmtPct(pnl / cfg.cost.total * 100)}）`);
+      lines.push(cfg.mask ? `未實現損益：${fmtPct(pnl / cfg.cost.total * 100)}` : `未實現損益：${pnl >= 0 ? '+' : ''}${fmt(pnl, 0)} TWD（${fmtPct(pnl / cfg.cost.total * 100)}）`);
     }
     const top = Object.entries(cfg.holdings || {}).filter(([id, q])=>q > 0 && prices[id])
       .map(([id, q])=>({id, v: q * prices[id].twd})).sort((a, b)=>b.v - a.v).slice(0, 5);
@@ -170,17 +196,19 @@ export function sanitizeConfig(c){
   const str = (v, n = 200) => String(v == null ? '' : v).slice(0, n);
   const alerts = (Array.isArray(c.alerts) ? c.alerts : []).slice(0, 200).filter(a=>a && a.id && ['total', 'coin', 'drift', 'chg', 'pnl', 'share', 'stable'].includes(a.kind))
     .map(a=>({id: str(a.id, 40), kind: a.kind, coin: a.coin ? str(a.coin, 80) : null, pf: a.pf ? str(a.pf, 40) : null, op: str(a.op, 10), cur: str(a.cur, 5),
-              value: num(a.value), armedAt: num(a.armedAt), desc: str(a.desc)}));
+              value: num(a.value), armedAt: num(a.armedAt), desc: str(a.desc), ...(a.hide ? {hide: true} : {})}));
   const pfs = (Array.isArray(c.pfs) ? c.pfs : []).slice(0, 50).map(p=>({id: str(p.id, 40), name: str(p.name, 60), hold: map(p.hold), target: map(p.target)}));
   const dca = (Array.isArray(c.dca) ? c.dca : []).slice(0, 100).map(x=>({id: str(x.id, 40), coin: str(x.coin, 80), amount: num(x.amount), day: num(x.day),
-    start: str(x.start, 10), lastDone: str(x.lastDone, 7), active: x.active !== false, desc: str(x.desc)}));
+    start: str(x.start, 10), lastDone: str(x.lastDone, 10), active: x.active !== false, desc: str(x.desc),
+    ...(['month', 'week', 'day'].includes(x.freq) ? {freq: x.freq, wd: Math.min(6, Math.max(0, num(x.wd))), every: Math.min(365, Math.max(1, Math.round(num(x.every)) || 1)),
+      days: (Array.isArray(x.days) ? x.days : []).slice(0, 31).map(num).filter(d=>d >= 1 && d <= 31)} : {})}));
   const push = c.push || {};
   return {alerts, pfs, dca, holdings: map(c.holdings), symbols: Object.fromEntries(Object.entries(c.symbols || {}).slice(0, 500).map(([k, v])=>[str(k, 80), str(v, 15)])),
     cost: {total: num(c.cost && c.cost.total), complete: !!(c.cost && c.cost.complete)},
     push: {tgToken: str(push.tgToken), tgChat: str(push.tgChat, 40), dcHook: str(push.dcHook, 300)},
     stables: (Array.isArray(c.stables) ? c.stables : []).slice(0, 100).map(x=>str(x, 80)),
     alertsPush: c.alertsPush !== false, daily: {on: !!(c.daily && c.daily.on), hour: num(c.daily && c.daily.hour)},
-    tz: Math.max(-720, Math.min(840, num(c.tz))), updatedAt: num(c.updatedAt)};
+    mask: !!c.mask, tz: Math.max(-720, Math.min(840, num(c.tz))), updatedAt: num(c.updatedAt)};
 }
 
 /* ---------------- 網路 ---------------- */

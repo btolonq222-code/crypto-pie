@@ -21,7 +21,7 @@
   </script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3"></script>
   <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-datalabels@2.2.0"></script>
-  <link rel="stylesheet" href="app.css?v=8">
+  <link rel="stylesheet" href="app.css?v=9">
 </head>
 <body>
   <div class="container">
@@ -119,11 +119,13 @@
       <button data-tab="accounts" role="tab" id="tab-accounts">帳戶同步</button>
       <button data-tab="alerts" role="tab" id="tab-alerts">提醒</button>
       <button data-tab="kline" role="tab" id="tab-kline">K 線</button>
-      <button data-tab="all" role="tab" id="tab-all">全部</button>
+      <button data-tab="all" role="tab" id="tab-all">目錄</button>
     </nav>
 
+    <div id="toc" role="tabpanel" aria-labelledby="tab-all" tabindex="-1" hidden></div>
+
     <div class="tab-pane" data-tab="assets" role="tabpanel" id="pane-assets" aria-labelledby="tab-assets" tabindex="-1">
-    <div class="kpi-grid" id="kpi-grid"></div>
+    <div class="kpi-grid" id="kpi-grid" data-toc="總覽（總資產、損益、圓餅圖、資料健康度）"></div>
     <div class="overview">
       <div class="pie-box">
         <div class="pie-head"><div class="seg" id="pie-view" role="group" aria-label="圓餅圖分組"><button data-view="coin">依幣種</button><button data-view="cat">依類別</button></div></div>
@@ -248,25 +250,39 @@
           <div id="tx-bench"></div>
         </details>
         <details id="tx-dca-wrap" class="tx-details"><summary>定期定額排程</summary>
-          <div class="muted" style="font-size:13px;margin-top:4px;">設定每月固定買入的幣種與金額。到了扣款日，網頁會跳出提醒（有設定推播也會推到手機），按「記錄」就用當天價格新增一筆買入。頁面要開著（或之後打開）才會檢查。</div>
+          <div class="muted" style="font-size:13px;margin-top:4px;">設定固定買入的幣種、金額與週期。到了扣款日，網頁會跳出提醒（有設定推播也會推到手機），按「記錄」就用當天價格新增一筆買入。穩定幣也可以排程。頁面要開著（或之後打開）才會檢查。</div>
           <div class="alert-form" id="dca-form" style="margin-top:6px;">
             <select id="dca-coin" aria-label="定期定額幣種"></select>
-            每月 <input type="number" id="dca-day" min="1" max="28" step="1" value="5" style="width:60px;" aria-label="每月扣款日（1 到 28 號）"> 號
+            <select id="dca-freq" aria-label="扣款週期"><option value="month">每月</option><option value="week">每週</option><option value="week2">每 2 週</option><option value="day">每天</option><option value="dayn">每隔幾天</option></select>
+            <span id="dca-day-wrap"><input type="text" id="dca-day" inputmode="numeric" value="5" style="width:90px;" title="可以填多個日期，例如 6,16,26；填 31 代表月底" aria-label="每月扣款日，可以用逗號分開多個日期"> 號</span>
+            <select id="dca-wd" aria-label="星期幾" hidden><option value="1">週一</option><option value="2">週二</option><option value="3">週三</option><option value="4">週四</option><option value="5">週五</option><option value="6">週六</option><option value="0">週日</option></select>
+            <span id="dca-every-wrap" hidden>每 <input type="number" id="dca-every" min="2" max="365" step="1" value="10" style="width:64px;" aria-label="間隔天數"> 天</span>
             買 NT$ <input type="number" id="dca-amt" min="0" step="any" placeholder="金額" style="width:110px;" aria-label="每期金額（台幣）">
             手續費 <input type="number" id="dca-fee" min="0" max="10" step="any" placeholder="0" style="width:60px;" aria-label="手續費百分比"> %
             <input type="text" id="dca-tag" maxlength="20" list="tx-tag-list" placeholder="標籤（可空白）" style="width:110px;" aria-label="定期定額標籤">
             從 <input type="date" id="dca-start" aria-label="開始日期"> 開始
             <button class="btn" onclick="addDcaPlan()">新增排程</button>
           </div>
+          <div id="dca-preview" class="muted" style="font-size:13px;" role="status" aria-live="polite"></div>
           <div id="dca-list"></div>
         </details>
         <details id="tx-tag-wrap" class="tx-details" hidden><summary>標籤損益（策略分類）</summary><div id="tx-tags"></div></details>
         <details id="tx-report-wrap" class="tx-details" hidden><summary>年度報表（可列印成 PDF）</summary>
           <div class="alert-form"><label>年度 <select id="report-year"></select></label>
             <button class="btn" onclick="openAnnualReport()">產生報表</button>
-            <span class="muted" style="font-size:13px;">所有投資組合合計；會開新視窗，可以用瀏覽器「列印 → 另存為 PDF」。報表不套用隱私模式。</span></div></details>
+            <label><input type="checkbox" id="report-mask"> 隱藏金額（金額與數量換成 ****，只留百分比）</label>
+            <span class="muted" style="font-size:13px;">所有投資組合合計；會開新視窗，可以用瀏覽器「列印 → 另存為 PDF」。</span></div></details>
         <details id="tx-tax-wrap" class="tx-details" hidden><summary>台灣報稅輔助（財產交易所得／海外所得）</summary><div id="tx-tax"></div></details>
-        <div class="tx-filter" id="tx-filter-wrap"><label for="tx-filter">篩選：</label><select id="tx-filter"></select></div>
+        <div id="tx-filter-wrap" data-toc="交易明細（搜尋、篩選）">
+          <div class="alert-form" role="search" aria-label="搜尋交易">
+            <input type="search" id="tx-f-text" placeholder="搜尋幣種、備註、標籤…" aria-label="搜尋交易" autocomplete="off">
+            <select id="tx-filter" aria-label="幣種或標籤"></select>
+            <select id="tx-f-type" aria-label="交易類型"><option value="">全部類型</option><option value="buy">買入</option><option value="sell">賣出</option><option value="swap">兌換</option><option value="in">轉入</option><option value="reward">空投/質押收益</option><option value="out">轉出</option><option value="fee">扣幣手續費</option></select>
+            <select id="tx-f-src" aria-label="來源"></select>
+            <span class="nowrap"><input type="date" id="tx-f-from" aria-label="開始日期"> ～ <input type="date" id="tx-f-to" aria-label="結束日期"></span>
+            <button class="btn soft" id="tx-f-clear" hidden>清除條件</button>
+          </div>
+          <div id="tx-f-result" class="muted" style="font-size:13px;" role="status" aria-live="polite"></div></div>
         <div id="tx-list"></div>
       </div>
     </div>
@@ -469,9 +485,11 @@
           <label><input type="checkbox" id="push-daily"> 每天</label>
           <select id="push-hour" aria-label="每日摘要時間"></select>
           <label>傳送資產摘要</label>
+          <label>推播裡的金額 <select id="push-mask"><option value="auto">跟著「隱藏金額」</option><option value="on">一律隱藏</option><option value="off">一律顯示</option></select></label>
           <button class="btn" onclick="savePushCfg()">儲存</button>
           <button class="btn soft" onclick="testPush()">傳送測試訊息</button>
         </div>
+        <div id="push-mask-note" class="muted" style="font-size:13px;"></div>
         <div id="push-status" class="muted" style="font-size:13px;" role="status" aria-live="polite"></div>
       </div>
     </div>
@@ -492,10 +510,26 @@
     </div>
 
     <div class="tab-pane" data-tab="kline" role="tabpanel" id="pane-kline" aria-labelledby="tab-kline" tabindex="-1">
-    <div class="muted" style="font-size:13px;">K 線由 TradingView 提供，取自交易所的 USDT 交易對，價格<b>以 USDT 計價</b>（不是台幣），展開後標題會標出交易所與交易對。</div>
-    <div id="all-kline-blocks"></div>
+    <div class="section" id="wall-section" style="margin-top:0;">
+      <div class="hist-head"><h4>小圖牆</h4>
+        <div class="seg" id="wall-range" role="group" aria-label="小圖牆期間"><button data-days="7">7 天</button><button data-days="30">30 天</button><button data-days="90">90 天</button></div></div>
+      <div class="muted wall-legend"><span class="lv-key avg"></span>買入均價 <span class="lv-key alert"></span>價格提醒；點一下看大張 K 線。</div>
+      <div id="kline-wall"></div>
+    </div>
+    <div class="section">
+      <div class="hist-head"><h4>單幣 K 線</h4>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <div class="seg" id="kline-mode" role="group" aria-label="圖表類型"><button data-mode="own">均價／提醒線圖</button><button data-mode="tv">TradingView</button></div>
+          <div class="seg" id="kline-int" role="group" aria-label="K 線週期"><button data-int="1h">1 小時</button><button data-int="4h">4 小時</button><button data-int="1d">日線</button><button data-int="1w">週線</button></div>
+        </div></div>
+      <div id="kline-src-note" class="muted" style="font-size:13px;"></div>
+      <div id="kline-empty" class="muted" hidden>還沒有幣種，先到「資產」分頁新增。</div>
+      <div id="all-kline-blocks"></div>
+      <details id="kline-stable" class="tx-details"><summary>穩定幣 K 線 <span id="kline-stable-names" class="muted"></span></summary><div id="stable-kline-blocks"></div></details>
+    </div>
     </div>
   </div>
+  <button id="toc-back" class="btn">↑ 目錄</button>
   <div id="undo-toast" role="status" aria-live="polite" hidden></div>
   <div id="alert-banner" role="region" aria-label="通知" aria-live="polite"></div>
 
@@ -616,9 +650,9 @@
     })();
     // 讀完 IndexedDB 再依序載入 calc.js（計算核心）與 app.js（主程式）；
     // 資料已經搬進 IndexedDB 卻打不開時，停下來提示，不要用空資料啟動
-    const APP_VER = '9'; // 改了任何 .js / app.css 時一起調高，避免瀏覽器快取到舊檔
+    const APP_VER = '10'; // 改了任何 .js / app.css 時一起調高，避免瀏覽器快取到舊檔
     // 依序載入：calc.js（計算核心）→ app.js（主程式）→ 各功能檔；全部載入後才啟動 initApp
-    const APP_FILES = ['calc.js', 'app.js', 'import.js', 'tx-tools.js', 'analysis.js', 'overview.js', 'insight.js'];
+    const APP_FILES = ['calc.js', 'app.js', 'import.js', 'tx-tools.js', 'analysis.js', 'overview.js', 'insight.js', 'kline.js'];
     // 可選：載入失敗（網路或防毒軟體誤判攔截）時照常啟動，只有帳戶同步不能用
     const OPTIONAL_FILES = ['accounts.js'];
     function showFatal(html){

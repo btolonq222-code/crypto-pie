@@ -4,7 +4,6 @@ const HISTORY_DAYS = 1100;               // 歷史紀錄最多保留約 3 年（
 const COIN_LIST_TTL = 7*24*60*60*1000;   // 幣種清單每 7 天重新下載
 const FX_TTL = 10*60*1000;               // 匯率快取 10 分鐘
 const FX_DEFAULT = 32.0;                 // 從未成功抓過匯率時的後備值
-const KLINE_IFRAME_TIMEOUT = 8000;       // iframe 載入最多等 8 秒就換下一個
 const PIE_COLORS = ['#4682b4','#ff9800','#4caf50','#e94e4e','#9c27b0','#ffd600','#0097a7','#ff6f00','#f06292','#607d8b','#03a9f4'];
 
 const $ = id => document.getElementById(id);
@@ -1672,9 +1671,11 @@ function checkAlerts(fresh, totalComplete){
   renderAlerts(); // 更新「上次檢查」
 }
 function notifyAlert(a, cur, src = '網頁', ts){
-  const msg = a.kind === 'chg' || a.kind === 'pnl' ? `${alertDesc(a)}（目前 ${fmtPct(cur)}）` : a.kind === 'share' || a.kind === 'stable' ? `${alertDesc(a)}（目前 ${cur.toFixed(2)}%）` : a.kind === 'drift'
+  const full = a.kind === 'chg' || a.kind === 'pnl' ? `${alertDesc(a)}（目前 ${fmtPct(cur)}）` : a.kind === 'share' || a.kind === 'stable' ? `${alertDesc(a)}（目前 ${cur.toFixed(2)}%）` : a.kind === 'drift'
     ? `${alertDesc(a)}（目前 ${coinSymbol(a.hitCoin)} 偏離 ${cur.toFixed(2)}%，可以看「目標配置與再平衡建議」）`
     : `${alertDesc(a)}（目前 ${a.cur === 'USD' ? 'US$' : 'NT$'} ${fmtMoney(cur, cur < 1 ? 8 : 2)}）`;
+  const secret = alertSecret(a), safe = secret ? alertDesc(a, true) : full; // 會透露總資產或均價的提醒，隱藏金額時只說條件
+  const msg = privacyOn ? safe : full;
   if('Notification' in window && Notification.permission === 'granted'){
     try{ new Notification(alertTitle(a), {body: msg}); }catch(e){}
   }
@@ -1684,13 +1685,14 @@ function notifyAlert(a, cur, src = '網頁', ts){
   item.querySelector('span').textContent = '🔔 ' + msg;
   item.querySelector('button').onclick = ()=>item.remove();
   $('alert-banner').appendChild(item);
-  logEvent('alert', msg, {mask: a.kind === 'total' || a.tpl === 'cost' ? alertDesc(a, true) : '', src, ts});
-  // 舊版 Worker 不認得「穩定幣占比」，改由網頁自己推播
-  if(src === '網頁') pushRemote(alertTitle(a) + '：' + msg, a.kind === 'stable' && !(workerCfg.v >= 2));
+  logEvent('alert', full, {mask: secret ? safe : '', src, ts});
+  // 舊版 Worker 不認得「穩定幣占比」、也不會隱藏金額，改由網頁自己推播
+  if(src === '網頁') pushRemote(alertTitle(a) + '：' + (pushMasked() ? safe : full), (a.kind === 'stable' && !(workerCfg.v >= 2)) || (secret && workerOldMask()));
 }
 
 /* ================= 交易紀錄 UI ================= */
 let txShowAll = false;
+let txQuery = {}; // 明細的搜尋條件 {text, type, src, from, to}（只放記憶體；幣種與標籤用 #tx-filter）
 let editingTx = null; // 編輯中的交易 {pfId, txId}；null = 新增模式
 const TX_PAGE = 50;
 function renderTxSection(){
@@ -1742,6 +1744,12 @@ function renderTxSection(){
   $('tx-tag-list').innerHTML = [...new Set(portfolios.flatMap(q=>q.txs.map(t=>t.tag)).filter(Boolean))].sort().map(g=>`<option value="${esc(g)}">`).join('');
   filSel.value = [...filSel.options].some(o=>o.value === prevFil) ? prevFil : 'all';
   $('tx-filter-wrap').hidden = !all.length;
+  // 來源下拉：只列出有用到的來源
+  const srcSel = $('tx-f-src'), used = {};
+  for(const x of all){ const k = txSource(x.t); used[k] = (used[k] || 0) + 1; }
+  if(txQuery.src && !used[txQuery.src]) txQuery.src = '';
+  srcSel.innerHTML = '<option value="">全部來源</option>' + Object.keys(TX_SOURCES).filter(k=>used[k]).map(k=>`<option value="${k}">${TX_SOURCES[k]}（${used[k]} 筆）</option>`).join('');
+  srcSel.value = txQuery.src || '';
 
   // 各幣種彙總、年度報表、對帳、單幣走勢
   renderTxSummary();
@@ -1754,15 +1762,22 @@ function renderTxSection(){
   renderReportForm();
   checkRecon();
   if(coinChartState) renderCoinChart();
-  if(!all.length){ $('tx-list').innerHTML = ''; return; }
-
-  // 明細（新到舊）
-  const fil = filSel.value;
-  const list = all.filter(x=>fil === 'all' || (fil.startsWith('tag:') ? x.t.tag === fil.slice(4) : x.t.coin === fil)).reverse();
+  renderTxList();
+}
+// 交易明細（新到舊），套用搜尋與篩選
+function renderTxList(){
+  const p = curPf(), all = (p ? [p] : portfolios).flatMap(q=>q.txs.map(t=>({t, pf:q})));
+  if(!all.length){ $('tx-list').innerHTML = ''; $('tx-f-result').textContent = ''; return; }
+  const list = filterTxs(all, Object.assign({pick: $('tx-filter').value}, txQuery), id=>getCoinDisplayName(id) + ' ' + coinSymbol(id)).reverse();
+  const filtered = list.length !== all.length || Object.values(txQuery).some(Boolean);
+  $('tx-f-clear').hidden = !filtered && $('tx-filter').value === 'all';
+  const sum = k => list.filter(x=>x.t.type === k).reduce((s, x)=>s + txTotal(x.t), 0), nb = sum('buy'), ns = sum('sell');
+  $('tx-f-result').textContent = !filtered ? '' : `符合 ${list.length} 筆${nb ? `｜買入合計 ${M('NT$ ' + fmtMoney(nb, 0))}` : ''}${ns ? `｜賣出合計 ${M('NT$ ' + fmtMoney(ns, 0))}` : ''}`;
+  if(!list.length){ $('tx-list').innerHTML = '<div class="muted" style="margin-top:8px;">沒有符合條件的交易，可以放寬條件或按「清除條件」。</div>'; return; }
   const shown = txShowAll ? list : list.slice(0, TX_PAGE);
   const merged = !p;
   $('tx-list').innerHTML = `<div class="sub-title">交易明細</div><div class="table-wrap"><table class="tx-table">
-    <thead><tr><th>日期</th>${merged ? '<th>投資組合</th>' : ''}<th>類型</th><th>幣種</th><th>數量</th><th>單價 (TWD)</th><th>手續費</th><th>總額 (TWD)</th>${merged ? '' : '<th></th>'}</tr></thead>
+    <thead><tr><th>日期</th>${merged ? '<th>投資組合</th>' : ''}<th>類型</th><th>幣種</th><th>數量</th><th>單價 (TWD)</th><th>手續費</th><th>總額 (TWD)</th><th>來源</th>${merged ? '' : '<th></th>'}</tr></thead>
     <tbody>${shown.map(({t, pf})=>{
       const tt = txTypeOf(t), total = txTotal(t);
       const priceTxt = t.fmv > 0 ? `<span class="muted" title="取得當天市價">${fmtPrice(t.fmv, 'zh-TW')}</span>` : !tt.price ? '-' : fmtPrice(t.price, 'zh-TW') === '-' ? '0' : fmtPrice(t.price, 'zh-TW');
@@ -1770,7 +1785,7 @@ function renderTxSection(){
         <td data-label="日期">${esc(t.date)}</td>${merged ? `<td data-label="投資組合">${esc(pf.name)}</td>` : ''}
         <td class="tx-type-cell"><b class="${tt.cls}">${tt.label}</b>${t.link ? '<span class="tag-chip" title="幣換幣的其中一筆">兌換</span>' : ''}${t.tag ? `<span class="tag-chip">${esc(t.tag)}</span>` : ''}${t.note ? ` <span class="muted">${esc(t.note)}</span>` : ''}</td>
         <td data-label="幣種">${esc(coinSymbol(t.coin))}</td><td data-label="數量">${M(fmtQty(t.qty))}</td><td data-label="單價 (TWD)">${priceTxt}</td>
-        <td data-label="手續費">${t.fee ? M(fmtMoney(t.fee)) : '-'}</td><td data-label="總額 (TWD)">${total === null ? '-' : M(fmtMoney(total, 0))}</td>
+        <td data-label="手續費">${t.fee ? M(fmtMoney(t.fee)) : '-'}</td><td data-label="總額 (TWD)">${total === null ? '-' : M(fmtMoney(total, 0))}</td><td data-label="來源" class="muted tx-src">${TX_SOURCES[txSource(t)]}</td>
         ${merged ? '' : '<td class="no-label" style="white-space:nowrap;"><button class="btn soft" data-txedit="1">編輯</button> <button class="btn danger" data-txdel="1">刪除</button></td>'}</tr>`;
     }).join('')}</tbody></table></div>` +
     (list.length > TX_PAGE ? `<button class="btn soft" data-txmore="1" style="margin-top:6px;">${txShowAll ? '只顯示最近 ' + TX_PAGE + ' 筆' : `顯示全部 ${list.length} 筆`}</button>` : '') +
@@ -2385,6 +2400,7 @@ function downloadCSV(filename, rows){
   downloadBlob(filename, new Blob([text], {type:'text/csv;charset=utf-8'}));
 }
 function exportCSV(kind){
+  if(!kind || !okToReveal('CSV 檔')) return;
   const d = localDateStr();
   if(kind === 'holdings'){
     const rows = [['投資組合','幣種','代號','CoinGecko ID','持有數量','價格 (USD)','價格 (TWD)','持有價值 (TWD)','占比 (%)','買入均價 (TWD)','成本 (TWD)','未實現損益 (TWD)','已實現損益 (TWD)','價格時間']];
@@ -2397,10 +2413,10 @@ function exportCSV(kind){
     }
     downloadCSV(`crypto_holdings_${d}.csv`, rows);
   }else if(kind === 'txs'){
-    const rows = [['投資組合','日期','類型','幣種','代號','CoinGecko ID','數量','單價 (TWD)','手續費 (TWD)','總額 (TWD)','標籤','備註']];
+    const rows = [['投資組合','日期','類型','幣種','代號','CoinGecko ID','數量','單價 (TWD)','手續費 (TWD)','總額 (TWD)','標籤','備註','來源']];
     for(const p of portfolios) for(const t of p.txs){
       rows.push([p.name, t.date, txTypeOf(t).label, coinName(t.coin), coinSymbol(t.coin), t.coin, r8(t.qty),
-        txTypeOf(t).price ? r8(t.price) : null, r2(t.fee), r2(txTotal(t)), t.tag || '', t.note || '']);
+        txTypeOf(t).price ? r8(t.price) : null, r2(t.fee), r2(txTotal(t)), t.tag || '', t.note || '', TX_SOURCES[txSource(t)]]);
     }
     if(rows.length === 1){ alert('目前沒有任何交易紀錄。'); return; }
     downloadCSV(`crypto_transactions_${d}.csv`, rows);
@@ -2809,6 +2825,8 @@ function setPressed(b, on){ b.classList.toggle('active', on); b.setAttribute('ar
 function applyPrivacyUI(){
   $('privacy-toggle').textContent = privacyOn ? '👁 顯示金額' : '🙈 隱藏金額';
   setPressed($('privacy-toggle'), privacyOn);
+  $('report-mask').checked = privacyOn; // 報表預設跟著隱私模式
+  renderPushMaskNote();
   document.body.classList.toggle('privacy', privacyOn); // 金額輸入框（.money）用樣式遮起來
 }
 function togglePrivacy(){
@@ -2822,6 +2840,8 @@ function togglePrivacy(){
   renderTxSection();
   if(acctReady()) renderAccounts();
   if(btState) renderBacktestChart();
+  updateDcaForm();
+  scheduleWorkerSync(); // 推播要不要隱藏金額可能跟著改變
   if(goalState) runGoal(); // 重畫遮蔽／取消遮蔽的金額
   renderScenarios();
 }
@@ -2848,110 +2868,6 @@ function toggleTheme(){
   if(goalState) renderGoalChart();
 }
 
-/* ================= K 線（依目前檢視的幣種全部顯示） ================= */
-// 每個幣種一個區塊，預設只顯示標題與按鈕；點「顯示 K 線」才查交易對並載入 TradingView。
-// 每次刷新都會呼叫，但只增刪有變動的幣種，已開啟的 K 線不會被重新載入。
-// 目前展開的幣種；存在 localStorage，重新整理後自動展開（只保留仍在任一投資組合中的幣種）
-let klineOpened = new Set(loadJSON('kline_opened', []).filter(c=>allCoinIds().includes(c)));
-function saveKlineOpened(){ saveJSON('kline_opened', [...klineOpened]); }
-let klineKey = null; // 目前區塊對應的 API 來源 + 主題；有變就全部重建
-
-function renderAllKlines(){
-  const block = $("all-kline-blocks");
-  const coins = viewCoins();
-  const all = allCoinIds();
-  // 移除區塊前先放行正在等待的 iframe，避免佇列卡到逾時
-  const releaseBlock = el=>{ if(el._klineDone) el._klineDone(); el.remove(); };
-  const key = selectedApi + '|' + theme;
-  if(klineKey !== key){ block.querySelectorAll('.kline-block').forEach(releaseBlock); klineKey = key; }
-  block.querySelectorAll('.kline-block').forEach(el=>{ if(!coins.includes(el.dataset.coin)) releaseBlock(el); });
-  for(const c of [...klineOpened]) if(!all.includes(c)) klineOpened.delete(c);
-  saveKlineOpened();
-  const existing = new Map([...block.querySelectorAll('.kline-block')].map(el=>[el.dataset.coin, el]));
-  for(const cid of coins){
-    const old = existing.get(cid);
-    if(old){
-      // 幣種清單晚到時，順便更新收起中區塊的標題
-      if(!klineOpened.has(cid)) old.querySelector('.kline-title').textContent = klineTitle(cid);
-      continue;
-    }
-    const div = document.createElement('div');
-    div.className = 'kline-block';
-    div.dataset.coin = cid;
-    div.innerHTML = `<div class="kline-head"><div class="kline-title"></div><button class="kline-toggle"></button></div><div class="kline-body"></div>`;
-    div.querySelector('.kline-toggle').onclick = ()=>toggleKline(div);
-    block.appendChild(div);
-    if(klineOpened.has(cid)) loadKline(div); else showKlineClosed(div);
-  }
-}
-const klineTitle = cid => `${getCoinDisplayName(cid)} K 線（以 USDT 計價）`;
-function showKlineClosed(div){
-  div.querySelector('.kline-title').textContent = klineTitle(div.dataset.coin);
-  if(div._klineDone) div._klineDone(); // 收起時不必再等這個 iframe，讓下一個開始載入
-  div.querySelector('.kline-body').innerHTML = '';
-  delete div.dataset.failed;
-  const btn = div.querySelector('.kline-toggle');
-  btn.disabled = false; btn.textContent = '顯示 K 線';
-}
-function toggleKline(div){
-  const cid = div.dataset.coin;
-  if(div.dataset.failed){ loadKline(div); return; } // 「重試」：維持展開，重新載入
-  if(klineOpened.has(cid)){ klineOpened.delete(cid); showKlineClosed(div); }
-  else { klineOpened.add(cid); loadKline(div); }
-  saveKlineOpened();
-}
-// 依序載入：同一時間只處理一個 K 線（查交易對 + 等 iframe 載完），其餘排隊
-let klineQueue = Promise.resolve();
-function loadKline(div){
-  const btn = div.querySelector('.kline-toggle');
-  delete div.dataset.failed;
-  btn.disabled = true; btn.textContent = '等待載入…';
-  klineQueue = klineQueue.then(()=>runLoadKline(div)).catch(e=>console.warn('K 線載入錯誤', e));
-}
-async function runLoadKline(div){
-  const cid = div.dataset.coin;
-  const provider = selectedApi;
-  const btn = div.querySelector('.kline-toggle');
-  // 排隊期間若區塊被移除、或已收起，就跳過
-  if(!div.isConnected || !klineOpened.has(cid)) return;
-  btn.disabled = true; btn.textContent = '載入中…';
-  let symbol = null, failed = false;
-  try{ symbol = await apiProviders[provider].getTVSymbol(cid); }
-  catch(e){ failed = true; console.warn('查詢 K 線交易對失敗', cid, e); }
-  // 等待期間若區塊被移除、來源被切換或已收起，就不再處理
-  if(!div.isConnected || provider !== selectedApi || !klineOpened.has(cid)) return;
-  const name = getCoinDisplayName(cid);
-  const body = div.querySelector('.kline-body');
-  if(failed){
-    // 查詢失敗：保留展開狀態（下次開頁會再試），按鈕改成「重試」
-    div.dataset.failed = '1';
-    div.querySelector('.kline-title').textContent = `${name} K線`;
-    body.innerHTML = `<div class="no-kline">K 線交易對查詢失敗（可能是網路問題或被 API 限流），請稍後按「重試」。</div>`;
-    btn.disabled = false; btn.textContent = '重試';
-    return;
-  }
-  if(symbol){
-    const tvSrc = `https://tw.tradingview.com/widgetembed/?symbol=${encodeURIComponent(symbol)}&interval=60&hidetoptoolbar=1&theme=${theme === 'dark' ? 'dark' : 'light'}&style=1&timezone=Asia/Taipei&saveimage=0&toolbarbg=f1f3f6`;
-    const [ex, pair] = symbol.split(':'), quote = /USDT$/.test(pair || '') ? 'USDT' : '';
-    div.querySelector('.kline-title').textContent = `${name} K 線｜${ex} ${quote ? pair.slice(0, -4) + '/' + quote : pair}${quote ? '，以 ' + quote + ' 計價' : ''}`;
-    body.innerHTML = `<iframe src="${esc(tvSrc)}"></iframe>`;
-    btn.disabled = false; btn.textContent = '隱藏 K 線';
-    // 等這個 iframe 載完（或逾時、或被收起）才輪到下一個
-    await new Promise(resolve=>{
-      const iframe = body.querySelector('iframe');
-      const done = ()=>{ clearTimeout(timer); div._klineDone = null; resolve(); };
-      const timer = setTimeout(done, KLINE_IFRAME_TIMEOUT);
-      iframe.addEventListener('load', done, {once:true});
-      iframe.addEventListener('error', done, {once:true});
-      div._klineDone = done;
-    });
-    return;
-  }
-  div.querySelector('.kline-title').textContent = `${name} K線`;
-  body.innerHTML = `<div class="no-kline">無可用K線（API主流交易所USDT對無對應）</div>`;
-  btn.disabled = false; btn.textContent = '隱藏 K 線';
-}
-
 /* ================= 成本計算方式 ================= */
 function changeRewardBasis(b){
   setRewardBasis(b);
@@ -2973,8 +2889,6 @@ function changeCostMethod(m){
 }
 
 
-
-
 /* ================= 初始化 ================= */
 function fmtBytes(n){ return n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB'; }
 async function renderStorageInfo(){
@@ -2989,6 +2903,8 @@ async function renderStorageInfo(){
 }
 /* ---------- 分頁 ---------- */
 const TABS = ['assets', 'tx', 'hist', 'analysis', 'accounts', 'alerts', 'kline', 'all'];
+let allOpen = false; // 「目錄」分頁裡是否把所有內容攤開成一頁
+const tabOn = t => mainTab === t || (mainTab === 'all' && allOpen); // 這個分頁的內容目前看得到
 let mainTab = 'assets'; // 進站一律從資產總覽開始；main_tab 只給滑動切換判斷目前分頁
 // 手機：在內容區左右滑動切換分頁（表格、圖表、輸入框、K 線裡的滑動不算）
 function initSwipeTabs(){
@@ -3019,13 +2935,17 @@ function setTab(t, scroll = false){
     b.classList.toggle('active', on);
     b.setAttribute('aria-selected', on ? 'true' : 'false');
     b.tabIndex = on ? 0 : -1; // 方向鍵在分頁之間移動，Tab 鍵直接跳到內容
-    if(b.dataset.tab !== 'all') b.setAttribute('aria-controls', 'pane-' + b.dataset.tab);
+    b.setAttribute('aria-controls', b.dataset.tab === 'all' ? 'toc' : 'pane-' + b.dataset.tab);
   });
-  document.querySelectorAll('.tab-pane').forEach(p=>{ p.hidden = t !== 'all' && p.dataset.tab !== t; });
-  if((t === 'accounts' || t === 'all') && acctReady()) renderAccounts();
-  if((t === 'analysis' || t === 'all') && initialized) autoAnalysis(true); // 進入分頁就用目前參數計算
-  if((t === 'hist' || t === 'all') && initialized) renderCoinContrib();
-  if(t === 'tx' || t === 'all') renderTxMonthly(); // 隱藏時沒有畫
+  document.querySelectorAll('.tab-pane').forEach(p=>{ p.hidden = !tabOn(p.dataset.tab); });
+  $('toc').hidden = t !== 'all';
+  document.body.classList.toggle('all-open', t === 'all' && allOpen); // 顯示「↑ 目錄」按鈕
+  if(t === 'all') renderToc();
+  if(tabOn('accounts') && acctReady()) renderAccounts();
+  if(tabOn('analysis') && initialized) autoAnalysis(true); // 進入分頁就用目前參數計算
+  if(tabOn('hist') && initialized) renderCoinContrib();
+  if(tabOn('tx')) renderTxMonthly(); // 隱藏時沒有畫
+  if(tabOn('kline') && initialized) renderAllKlines(); // K 線與小圖牆看得到才載入
   if(scroll){ const nav = $('main-tabs'); if(nav.getBoundingClientRect().top < 0) nav.scrollIntoView(); }
   const cur = document.querySelector(`#main-tabs [data-tab="${t}"]`);
   if(cur && cur.scrollIntoView) cur.scrollIntoView({block: 'nearest', inline: 'nearest'}); // 手機上分頁列可以橫向捲動
@@ -3079,6 +2999,7 @@ function initApp(){
   initOverview();
   initInsight();
   initAnalysis();
+  initKline();
   if(workerOn()) setTimeout(workerTick, 3000);
   initialized = true;
   fetchPrices();
@@ -3135,7 +3056,18 @@ function initApp(){
   $('contrib-amt').addEventListener('input', onContribInput);
   $('alert-target').addEventListener('change', updateAlertFormUI);
   $('alert-cur').addEventListener('change', updateAlertFormUI);
-  $('tx-filter').addEventListener('change', ()=>{ txShowAll = false; renderTxSection(); });
+  $('tx-filter').addEventListener('change', ()=>{ txShowAll = false; renderTxList(); });
+  const onTxQuery = ()=>{ txQuery = {text: $('tx-f-text').value.trim(), type: $('tx-f-type').value, src: $('tx-f-src').value, from: $('tx-f-from').value, to: $('tx-f-to').value}; txShowAll = false; renderTxList(); };
+  for(const id of ['tx-f-type', 'tx-f-src', 'tx-f-from', 'tx-f-to']) $(id).addEventListener('change', onTxQuery);
+  let txTimer = null;
+  $('tx-f-text').addEventListener('input', ()=>{ clearTimeout(txTimer); txTimer = setTimeout(onTxQuery, 200); });
+  $('tx-f-clear').addEventListener('click', ()=>{
+    for(const id of ['tx-f-text', 'tx-f-type', 'tx-f-src', 'tx-f-from', 'tx-f-to']) $(id).value = '';
+    $('tx-filter').value = 'all'; onTxQuery();
+  });
+  for(const id of ['dca-freq', 'dca-day', 'dca-wd', 'dca-every', 'dca-amt', 'dca-start']) $(id).addEventListener('input', updateDcaForm);
+  updateDcaForm();
+  for(const id of ['push-mask', 'push-alerts', 'push-daily']) $(id).addEventListener('change', renderPushMaskNote);
   $('tx-type').addEventListener('change', updateTxTypeUI);
   updateTxTypeUI();
   $('tx-note').addEventListener('keydown', e=>{ if(e.key === 'Enter'){ e.preventDefault(); submitTx(); } });
@@ -3169,7 +3101,7 @@ function initApp(){
   document.addEventListener('keydown', e=>{ if(e.key === 'Escape' && editingTx) cancelTxEdit(); });
   initSwipeTabs();
   $('tx-list').addEventListener('click', e=>{
-    if(e.target.closest('[data-txmore]')){ txShowAll = !txShowAll; renderTxSection(); return; }
+    if(e.target.closest('[data-txmore]')){ txShowAll = !txShowAll; renderTxList(); return; }
     const ed = e.target.closest('[data-txedit]');
     if(ed){ const tr = ed.closest('tr'); editTx(tr.dataset.pf, tr.dataset.tx); return; }
     const b = e.target.closest('[data-txdel]');
@@ -3197,7 +3129,7 @@ function initApp(){
   $('tx-import-panel').addEventListener('click', e=>{
     const b = e.target.closest('[data-imp-act]');
     if(!b) return;
-    if(b.dataset.impAct === 'ok') confirmImport(); else if(b.dataset.impAct === 'map-ok') confirmMapping(); else closeImport();
+    if(b.dataset.impAct === 'ok') confirmImport(); else if(b.dataset.impAct === 'map-ok') confirmMapping(); else if(b.dataset.impAct === 'remap') remapImport(); else if(b.dataset.impAct === 'rows'){ impState.rowsN += 200; renderImportPanel(); } else closeImport();
   });
   $('hist-range').addEventListener('click', e=>{ const b = e.target.closest('[data-range]'); if(b) setHistView({range: Number(b.dataset.range)}); });
   $('hist-cur').addEventListener('click', e=>{ const b = e.target.closest('[data-cur]'); if(b) setHistView({cur: b.dataset.cur}); });

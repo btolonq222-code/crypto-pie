@@ -750,6 +750,93 @@ module.exports = ({test, section, run, eq, near, ok, setPortfolio})=>{
     const w = await import('../worker/crypto-pie-worker.mjs'), now = Date.now();
     const cfg = w.sanitizeConfig({alerts: [{id: 's', kind: 'stable', op: 'below', cur: '%', value: 10, desc: '穩定幣'}], holdings: {bitcoin: 1, tether: 5}, stables: ['tether']});
     const px = t => ({bitcoin: {usd: 95, twd: 95}, tether: {usd: t, twd: t}});
-    eq([cfg.stables, w.evaluate(cfg, px(1), {}, now).messages.length, w.evaluate(cfg, px(5), {}, now).messages.length, w.evaluate(cfg, {bitcoin: {usd: 1, twd: 1}}, {}, now).messages.length, w.WORKER_VER], [['tether'], 1, 0, 0, 2]);
+    eq([cfg.stables, w.evaluate(cfg, px(1), {}, now).messages.length, w.evaluate(cfg, px(5), {}, now).messages.length, w.evaluate(cfg, {bitcoin: {usd: 1, twd: 1}}, {}, now).messages.length, w.WORKER_VER], [['tether'], 1, 0, 0, 3]);
+  });
+
+  section('第三批：定期定額週期、來源與篩選、疑似重複、隱私');
+  test('定期定額：每月多日、月底、每週、每 2 週、每幾天的扣款日', ()=>{
+    const P = (o, today) => run(`(()=>{ const p = normalizeDcaPlan(${JSON.stringify(Object.assign({pfId: 'a', coin: 'b', amount: 1000, start: '2024-01-01'}, o))}); return [dcaWhen(p), dcaDue(p, '${today}'), dcaMissed(p, '${today}'), dcaUpcoming(p, '${today}', 3)]; })()`);
+    eq(P({freq: 'month', days: [26, 6, 16, 6]}, '2024-01-20'), ['每月 6、16、26 號', '2024-01-16', ['2024-01-06'], ['2024-01-26', '2024-02-06', '2024-02-16']]);
+    eq(P({freq: 'month', days: [31], lastDone: '2024-01-31'}, '2024-02-29'), ['每月 31 號', '2024-02-29', [], ['2024-02-29', '2024-03-31', '2024-04-30']], '沒有 31 號用月底');
+    eq(P({freq: 'week', wd: 3}, '2024-01-10'), ['每週三', '2024-01-10', ['2024-01-03'], ['2024-01-10', '2024-01-17', '2024-01-24']]);
+    eq(P({freq: 'week', wd: 0, every: 2, lastDone: '2024-01-07'}, '2024-01-20'), ['每 2 週的週日', null, [], ['2024-01-21', '2024-02-04', '2024-02-18']]);
+    eq(P({freq: 'day', every: 10, lastDone: '2024-01-11'}, '2024-01-22'), ['每 10 天', '2024-01-21', [], ['2024-01-31', '2024-02-10', '2024-02-20']]);
+    eq(P({freq: 'day'}, '2024-01-01')[1], '2024-01-01');
+    eq(P({freq: 'week', wd: 1, active: false}, '2024-01-20').slice(1, 3), [null, []]);
+    eq(P({freq: 'week', wd: 1, start: '2024-02-01'}, '2024-01-20').slice(1), [null, [], ['2024-02-05', '2024-02-12', '2024-02-19']], '還沒開始');
+  });
+  test('定期定額：舊排程格式與行為不變；每月平均金額', ()=>{
+    const old = {id: 'd', pfId: 'a', coin: 'b', amount: 100, day: 5, feePct: 0.1, tag: 'x', active: true, lastDone: '2024-01', start: '2023-01-01'};
+    const same = (a, b) => eq(Object.entries(a).sort(), Object.entries(b).sort());
+    same(run(`normalizeDcaPlan(${JSON.stringify(old)})`), old);
+    same(run(`normalizeDcaPlan(${JSON.stringify(Object.assign({}, old, {freq: 'month', days: [5]}))})`), old); // 每月一次仍存成舊格式
+    eq(run(`[dcaMark({day: 5}, '2024-03-05'), dcaMark({freq: 'day'}, '2024-03-05')]`), ['2024-03', '2024-03-05']);
+    eq(run(`[{day: 1}, {freq: 'month', days: [6, 16]}, {freq: 'week', wd: 1, every: 1}, {freq: 'day', every: 1}].map(x=>Math.round(dcaPerMonth(Object.assign({amount: 1000}, x))))`), [1000, 2000, 4348, 30438]);
+    eq(run(`normalizeDcaPlan({pfId: 'a', coin: 'b', amount: 1, freq: 'week', wd: 9, every: 99, lastDone: '2024-01-05'})`).lastDone, '2024-01-05');
+  });
+  test('Worker 的扣款日和網頁一致；新週期只通知一次；隱藏金額', async ()=>{
+    const w = await import('../worker/crypto-pie-worker.mjs');
+    const plans = [{day: 5}, {day: 28, lastDone: '2024-02'}, {freq: 'month', days: [1, 15, 31]}, {freq: 'week', wd: 2, every: 1}, {freq: 'week', wd: 5, every: 2, lastDone: '2024-02-02'}, {freq: 'day', every: 9}].map(o=>Object.assign({id: 'x', pfId: 'a', coin: 'bitcoin', amount: 1000, active: true, start: '2024-01-10'}, o));
+    for(const o of plans){
+      const p = run(`normalizeDcaPlan(${JSON.stringify(o)})`), sp = w.sanitizeConfig({dca: [p]}).dca[0];
+      for(const d of ['2024-01-09', '2024-01-31', '2024-02-14', '2024-02-29', '2024-03-05', '2024-12-31']) eq(w.dcaDue(sp, d), run(`dcaDue(${JSON.stringify(p)}, '${d}')`), JSON.stringify(o) + d);
+    }
+    const cfg = w.sanitizeConfig({mask: true, tz: 480, holdings: {bitcoin: 1}, cost: {total: 50, complete: true}, daily: {on: true, hour: 0},
+      alerts: [{id: 't', kind: 'total', op: 'above', cur: 'TWD', value: 77, desc: '總資產 ≥ NT$ ****', hide: true}],
+      dca: [{id: 'w', coin: 'bitcoin', amount: 1000, active: true, freq: 'week', wd: 1, start: '2024-06-01', desc: '每週一買 BTC NT$ ****'}]});
+    const T = Date.UTC(2024, 5, 10, 1), r = w.evaluate(cfg, {bitcoin: {usd: 3, twd: 98765, chg24: 1}}, {}, T), all = r.messages.join('\n');
+    eq([r.messages.length, r.state.dca], [3, {w: '2024-06-10'}]);
+    ok(!/98,?765|77/.test(all) && all.includes('****') && all.includes('未實現損益：+'), all);
+    eq(w.evaluate(cfg, {bitcoin: {usd: 3, twd: 98765, chg24: 1}}, r.state, T + 864e5).messages.length, 1, '隔天只剩每日摘要');
+  });
+  test('交易來源與篩選搜尋', ()=>{
+    const r = run(`(()=>{ const T = o=>({t: normalizeTx(Object.assign({date: '2024-01-05', coin: 'bitcoin', type: 'buy', qty: 1, price: 1}, o)), pf: {name: '主要'}});
+      const l = [T({id: 'a', note: '冷錢包 備份', tag: '長期'}), T({id: 'b', src: 'okx-bill:1', type: 'sell', date: '2024-02-01'}), T({id: 'c', src: 'bnstmt:x', coin: 'ethereum', type: 'reward'}), T({id: 'd', note: '定期定額', date: '2024-03-01'}),
+        T({id: 'e', note: '期初持倉（對帳補足）'}), T({id: 'f', src: 'csv:1', link: 'L', coin: 'ethereum'}), T({id: 'g', note: '對帳調整', type: 'out'})];
+      const F = q=>filterTxs(l, q, id=>id === 'bitcoin' ? 'Bitcoin (BTC)' : 'Ethereum (ETH)').map(x=>x.t.id).join('');
+      return [l.map(x=>txSource(x.t)), F({}), F({text: 'btc 長期'}), F({text: 'OKX'}), F({type: 'swap'}), F({type: 'buy', src: 'manual'}), F({from: '2024-02-01', to: '2024-02-28'}), F({pick: 'tag:長期'}), F({pick: 'ethereum'}), F({text: '沒有這個'}), F({text: '冷錢包'})]; })()`);
+    eq(r, [['manual', 'okx', 'binance', 'dca', 'opening', 'csv', 'opening'], 'abcdefg', 'a', 'b', 'f', 'a', 'b', 'a', 'cf', '', 'a']);
+  });
+  test('匯入：疑似重複偵測（同日、同日合計、時差一天），不誤判真的不同的交易', ()=>{
+    const r = run(`(()=>{ const T = o=>normalizeTx(Object.assign({coin: 'btc', type: 'buy', price: 1000}, o)), R = (src, date, qty, o)=>Object.assign({src, date, qty, coin: 'btc', side: 'buy', price: 1000}, o);
+      const f = (recs, txs, srcs)=>[...findSimilarTxs(recs, txs, new Set(srcs || []))].map(([k, t])=>k + '>' + t.id);
+      const m = T({id: 'm', date: '2024-01-05', qty: 1});
+      return [
+        f([R('okx:1', '2024-01-05', 0.999), R('okx:2', '2024-01-05', 1)], [m]),                    // 一筆現有交易只對應一次
+        f([R('okx:1', '2024-01-05', 0.4), R('okx:2', '2024-01-05', 0.6)], [m]),                    // 多筆成交合計
+        f([R('okx:1', '2024-01-06', 1)], [m]), f([R('okx:1', '2024-01-07', 1)], [m]),             // 前後一天、差兩天
+        f([R('okx:1', '2024-01-05', 1.02), R('okx:2', '2024-01-05', 1, {side: 'sell'}), R('okx:3', '2024-01-05', 1, {price: 2000})], [m]),
+        f([R('okx:2', '2024-01-05', 1)], [T({id: 'o', date: '2024-01-05', qty: 1, src: 'okx:1'})]), // 同交易所不同訂單
+        f([R('csv:b', '2024-01-06', 1)], [T({id: 'c', date: '2024-01-05', qty: 1, src: 'csv:a'})], ['csv:a', 'csv:b']), // 檔案裡有它本人
+        f([R('binance:1', '2024-01-05', 1)], [T({id: 'o', date: '2024-01-05', qty: 1, note: '期初持倉'})])]; })()`);
+    eq(r, [['okx:1>m'], ['okx:1>m', 'okx:2>m'], ['okx:1>m'], [], [], [], [], []]);
+  });
+  test('隱藏金額：報表、推播、Worker 設定；舊版 Worker 由網頁代推', ()=>{
+    setPortfolio({id: 'p1', name: 'A', cryptos: ['bitcoin'], holding: {}, cost: {}, target: {}, txs: [{id: '1', date: '2024-01-02', coin: 'bitcoin', type: 'buy', qty: 1.2345, price: 765432, fee: 0}, {id: '2', date: '2024-02-02', coin: 'bitcoin', type: 'sell', qty: 0.2, price: 865432, fee: 0}]});
+    const html = run(`annualReportHtml('2024', true)`), plain = run(`annualReportHtml('2024')`);
+    ok(/173,086/.test(plain) && /1\.0345/.test(plain));
+    ok(!/\d{2,3},\d{3}|1\.0345/.test(html) && html.includes('****') && html.includes('已隱藏金額'), (html.match(/.{20}\d{2,3},\d{3}/) || [''])[0]);
+    const r = run(`(()=>{ const sent = [], _s = globalThis.sendPush; globalThis.sendPush = t=>{ sent.push(t); return []; };
+      lastPrices = {bitcoin: {usd: 25000, twd: 812345, chg24: 1, ts: Date.now()}}; dcaPlans = [normalizeDcaPlan({id: 'd', pfId: 'p1', coin: 'bitcoin', amount: 4321, freq: 'week', wd: 1, start: '2024-01-01'})];
+      priceAlerts = [{id: 't', kind: 'total', op: 'above', cur: 'TWD', value: 654321, active: true}, {id: 'c', kind: 'coin', coin: 'bitcoin', op: 'above', cur: 'TWD', value: 700000, active: true}];
+      const cfg = (mask, v)=>{ pushCfg = Object.assign({}, pushCfg, {tgToken: '1:x', tgChat: '1', mask, daily: true, hour: 0, alerts: true}); workerCfg.v = v; const c = buildWorkerConfig(); return [c.mask, c.alerts.map(a=>a.id + (a.hide ? '*' : '')).join(), c.dca[0].active, c.daily.on, /4,321/.test(c.dca[0].desc)]; };
+      const cfgs = [cfg('auto', 2), cfg('on', 2), cfg('on', 3)];
+      notifyAlert(priceAlerts[0], 812345); notifyAlert(priceAlerts[1], 812345); localStorage.removeItem('push_daily_last'); pushDailySummary(); privacyOn = true; const auto = pushMasked({mask: 'auto'}), off = pushMasked({mask: 'off'}); privacyOn = false;
+      const out = [cfgs, sent, auto, off]; globalThis.sendPush = _s; priceAlerts = []; dcaPlans = []; pushCfg = Object.assign({}, pushCfg, {tgToken: '', tgChat: '', mask: 'auto', daily: false}); workerCfg.v = 0; return out; })()`);
+    eq(r[0], [[false, 't,c', false, true, true], [true, 'c', false, false, false], [true, 't*,c', true, true, false]]);
+    eq([r[1].length, r[2], r[3]], [3, true, false]);
+    ok(!/654,321|812,345/.test(r[1][0]) && /700,000/.test(r[1][1]) && !/\d{3},\d{3}/.test(r[1][2]) && r[1][2].includes('****'), r[1].join('\n'));
+  });
+  test('K 線：疊加價位換算成美元；隱藏金額時不畫均價；資料來源依序退回', async ()=>{
+    setPortfolio({id: 'p1', name: 'A', cryptos: ['bitcoin'], holding: {bitcoin: 1}, cost: {bitcoin: 1300000}, target: {}, txs: []});
+    const r = run(`(()=>{ activePf = 'p1'; lastPrices = {bitcoin: {usd: 50000, twd: 1625000, ts: Date.now()}}; privacyOn = false;
+      priceAlerts = [{id: 1, kind: 'coin', coin: 'bitcoin', op: 'above', cur: 'USD', value: 60000, active: true}, {id: 2, kind: 'coin', coin: 'bitcoin', tpl: 'cost', op: 'below', cur: 'TWD', value: 1300000, active: true}, {id: 3, kind: 'coin', coin: 'bitcoin', op: 'below', cur: 'USD', value: 1, active: false}];
+      const f = ()=>klineLevels('bitcoin').map(x=>[x.kind, x.usd]), a = f(); privacyOn = true; const b = f(); privacyOn = false; priceAlerts = []; return [a, b]; })()`);
+    eq(r, [[['avg', 40000], ['alert', 60000], ['alert', 40000]], [['alert', 60000]]]);
+    const c = await run(`(async()=>{ const _a = globalThis.apiFetch, _e = globalThis.exchangeSymbol, urls = []; globalThis.exchangeSymbol = async()=>'BTC'; const bar = (v)=>[[1700000000000, v, v, v, v]];
+      globalThis.apiFetch = async u=>{ urls.push(u.split('/')[2]); if(u.includes('binance')) return {ok: false, status: 400}; if(u.includes('okx')) return {ok: true, json: async()=>({data: bar('9')})}; return {ok: true, json: async()=>bar(50100)}; };
+      const d = await fetchCandles('bitcoin', '1d'); globalThis.apiFetch = async()=>{ throw new Error('x'); }; let err = ''; try{ await fetchCandles('bitcoin', '1d'); }catch(e){ err = e.message; }
+      globalThis.apiFetch = _a; globalThis.exchangeSymbol = _e; return [d.ex, d.candles.length, urls.length, err]; })()`);
+    eq(c, ['coingecko', 1, 3, 'x'], 'OKX 價格差太多（同代號的別的幣）不採用');
   });
 };

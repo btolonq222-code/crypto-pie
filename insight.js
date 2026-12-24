@@ -101,17 +101,17 @@ async function copyText(text){
 async function copyRebalance(){
   const view = lastView, plan = view && view.pf && planOf(view);
   if(!plan || !plan.items.some(x=>x.act !== 'hold')) return;
-  if(privacyOn && !confirm('下單清單會包含實際的金額與數量（目前是隱藏金額模式）。要複製嗎？')) return;
+  if(!okToReveal('下單清單')) return;
   const n = plan.items.filter(x=>x.act !== 'hold').length;
   showToast(await copyText(orderListText(view, plan)) ? `已複製 ${n} 筆下單清單，可以貼到記事本或通訊軟體。` : '瀏覽器不允許複製，請改用表格手動抄寫。');
 }
 // 只買不賣試算：欄位空白時帶入合理的預設金額，使用者改過就不再動
-const dcaMonthlyTotal = () => dcaPlans.filter(x=>x.active && portfolios.some(p=>p.id === x.pfId)).reduce((t, x)=>t + x.amount, 0);
+const dcaMonthlyTotal = () => dcaPlans.filter(x=>x.active && portfolios.some(p=>p.id === x.pfId)).reduce((t, x)=>t + dcaPerMonth(x), 0);
 let contribAuto = true; // 目前的金額是自動帶入的
 function fillContribDefault(view){
   const inp = $('contrib-amt');
   if(document.activeElement === inp || !contribAuto) return;
-  const d = defaultContribution(rebalCfg.contrib, view.pf ? dcaPlans.filter(x=>x.active && x.pfId === view.pf.id).reduce((t, x)=>t + x.amount, 0) : 0, view.totalTWD);
+  const d = defaultContribution(rebalCfg.contrib, view.pf ? dcaPlans.filter(x=>x.active && x.pfId === view.pf.id).reduce((t, x)=>t + dcaPerMonth(x), 0) : 0, view.totalTWD);
   inp.value = d ? d.amount : '';
   $('contrib-src').textContent = !d ? '' : {last: '（上次使用的金額）', dca: '（每月定期定額合計）', pct: '（約總值的 5%，可以自行修改）'}[d.src];
 }
@@ -190,7 +190,7 @@ const CONTRIB_COINS = 20;
 let contribRun = 0, contribKey = '';
 async function renderCoinContrib(){
   const el = $('coin-contrib'), pts = pruneHistoryByDays(getHistory(), histView.range);
-  if(mainTab !== 'hist' && mainTab !== 'all') return; // 要下載歷史價格，看得到才算
+  if(!tabOn('hist')) return; // 要下載歷史價格，看得到才算
   const run = ++contribRun;
   if(pts.length < 2){ setHtml(el, '<div class="muted">需要至少兩天的歷史紀錄。</div>'); return; }
   const d0 = pts[0].date, d1 = pts[pts.length - 1].date, today = localDateStr(), twd = histView.cur === 'TWD';

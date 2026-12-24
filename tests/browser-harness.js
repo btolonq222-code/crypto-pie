@@ -46,6 +46,26 @@ function startServer(){
   return new Promise(r=>srv.listen(0, '127.0.0.1', ()=>r(srv)));
 }
 
+// 圖表程式（jsDelivr，版本固定）：由 Node 下載一次放進暫存資料夾，之後直接回給瀏覽器，避免多個測試同時跑時 CDN 偶發失敗
+const LIB_RE = /^https:\/\/cdn\.jsdelivr\.net\/npm\/(chart|lightweight-charts)/;
+const libs = new Map();
+function getLib(url){
+  if(!libs.has(url)) libs.set(url, (async ()=>{
+    const f = path.join(os.tmpdir(), 'crypto-pie-lib-' + url.replace(/[^\w.-]+/g, '_').slice(-90));
+    if(fs.existsSync(f)) return fs.readFileSync(f).toString('base64');
+    for(let i = 0; ; i++){
+      try{
+        const r = await fetch(url);
+        if(!r.ok) throw new Error('HTTP ' + r.status);
+        const b = Buffer.from(await r.arrayBuffer()), tmp = f + '.' + process.pid;
+        fs.writeFileSync(tmp, b); fs.renameSync(tmp, f);
+        return b.toString('base64');
+      }catch(e){ if(i >= 3) throw e; await sleep(1000 * (i + 1)); }
+    }
+  })());
+  return libs.get(url);
+}
+
 async function connect(browserPath, profile){
   const args = ['--remote-debugging-port=0', '--user-data-dir=' + profile, '--no-first-run', '--no-default-browser-check', '--disable-extensions', 'about:blank'];
   if(!SHOW) args.unshift('--headless=new', '--disable-gpu');
@@ -92,8 +112,14 @@ async function runSuite(body){
     if(d.method === 'Runtime.consoleAPICalled' && d.params.type === 'error') consoleErrors.push(d.params.args.map(a=>a.value || a.description || '').join(' ').slice(0, 200));
     if(d.method === 'Fetch.requestPaused'){
       const url = d.params.request.url;
-      const local = url.startsWith(ORIGIN), chartLib = /^https:\/\/cdn\.jsdelivr\.net\/npm\/chart/.test(url);
-      const allow = (local && !(state.blockAccounts && /\/accounts\.js/.test(url))) || chartLib || (ONLINE && !local);
+      const local = url.startsWith(ORIGIN);
+      if(LIB_RE.test(url) && !state.blockLibs){
+        getLib(url).then(body=>send('Fetch.fulfillRequest', {requestId: d.params.requestId, responseCode: 200, body,
+          responseHeaders: [{name: 'content-type', value: 'application/javascript; charset=utf-8'}, {name: 'access-control-allow-origin', value: '*'}]}),
+          ()=>send('Fetch.failRequest', {requestId: d.params.requestId, errorReason: 'Failed'}));
+        return;
+      }
+      const allow = (local && !(state.blockAccounts && /\/accounts\.js/.test(url))) || (ONLINE && !local);
       send(allow ? 'Fetch.continueRequest' : 'Fetch.failRequest', allow ? {requestId: d.params.requestId} : {requestId: d.params.requestId, errorReason: 'BlockedByClient'});
     }
   });

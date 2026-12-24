@@ -156,7 +156,7 @@ async function onImportFiles(files){
         // 看不出格式：用記住的欄位對應，沒有就請使用者指定
         const g = genericTable(t.text), saved = g && csvMaps()[g.sig];
         if(!g) errors.push(`${t.name}：${e.message}`);
-        else if(saved){ try{ parsed.push({name: t.name, ...parseGenericCsv(g.header, g.rows, saved), format: 'generic'}); }catch(err){ unknown.push({name: t.name, ...g}); } }
+        else if(saved){ try{ parsed.push({name: t.name, ...parseGenericCsv(g.header, g.rows, saved), format: 'generic', table: g}); }catch(err){ unknown.push({name: t.name, ...g}); } }
         else unknown.push({name: t.name, ...g});
       }
     }
@@ -176,6 +176,7 @@ async function onImportFiles(files){
 }
 // 解析好的檔案 → 去除重複、辨識幣種 → 預覽面板
 async function continueImport(p, parsed, errors){
+  const files0 = parsed;
   try{
     if(!parsed.length) throw new Error(errors.join('\n') || '沒有可讀取的 CSV');
     parsed.sort((a, b)=>(a.format === 'bill' ? 0 : 1) - (b.format === 'bill' ? 0 : 1)); // 帳單精度較高，同一筆訂單優先用它
@@ -210,7 +211,7 @@ async function continueImport(p, parsed, errors){
     if(!impState || impState.pfId !== p.id || curPf() !== p){ closeImport(); return; } // 期間切換了投資組合
     impState = {pfId: p.id, busy: null, files: parsed.map(f=>`${f.name}（${IMP_FMT_LABEL[f.format]}）`),
                 errors, recs, sk, otherTypes, dupFile, dupOld, coins,
-                from: '', to: '', includeTransfer: false, includeReward: true, merge: true, fx: 'hist', maxDir: 'in', reconcile: true, valueIns: true, trackQuote: false};
+                parsed: files0, fileSrcs: seen, rowSet: {}, rowsN: 50, rowsDup: null, from: '', to: '', includeTransfer: false, includeReward: true, merge: true, fx: 'hist', maxDir: 'in', reconcile: true, valueIns: true, trackQuote: false};
     renderImportPanel();
   }catch(e){
     impState = null; renderImportPanel();
@@ -239,7 +240,7 @@ function renderMappingPanel(s){
     const nSkip = r.sk.other + r.sk.fiat + Object.values(r.otherTypes).reduce((a, b)=>a + b, 0);
     prev = `<div style="font-size:14px;margin-top:6px;">可以匯入 <b>${r.recs.length}</b> 筆${nSkip ? `，略過 ${nSkip} 筆` : ''}${Object.keys(r.otherTypes).length ? `（看不出類型：${Object.entries(r.otherTypes).slice(0, 6).map(([k, v])=>`${esc(k)} ${v}`).join('、')}）` : ''}</div>
       <div class="table-wrap"><table><thead><tr><th>時間</th><th>類型</th><th>幣種</th><th>數量</th><th>單價 (${m.cur === 'TWD' ? 'TWD' : 'USD'})</th><th>手續費</th></tr></thead><tbody>
-      ${r.recs.slice(0, 5).map(x=>`<tr><td>${esc(x.time)}</td><td>${TX_TYPES[x.side].label}</td><td>${esc(x.sym)}</td><td>${fmtQty(x.qty)}</td><td>${x.priceUsd ? fmtPrice(x.priceUsd, 'zh-TW') : '-'}</td><td>${x.feeUsd ? fmtMoney(x.feeUsd) : '-'}</td></tr>`).join('')}
+      ${r.recs.slice(0, 5).map(x=>`<tr><td>${esc(x.time)}</td><td>${TX_TYPES[x.side].label}</td><td>${esc(x.sym)}</td><td>${M(fmtQty(x.qty))}</td><td>${x.priceUsd ? fmtPrice(x.priceUsd, 'zh-TW') : '-'}</td><td>${x.feeUsd ? M(fmtMoney(x.feeUsd)) : '-'}</td></tr>`).join('')}
       </tbody></table></div>`;
   }catch(e){ err = e.message; }
   $('tx-import-panel').innerHTML = `<div class="sub-title">自訂欄位匯入到「${esc(p ? p.name : '')}」</div>
@@ -266,15 +267,33 @@ function onMappingChange(t){
 async function confirmMapping(){
   const s = impState, p = s && portfolios.find(x=>x.id === s.pfId);
   if(!s || !s.mapping || !p) return;
-  const g = s.mapping, parsed = [], errors = [...(s.errors || [])];
+  const g = s.mapping, parsed = [...(g.base || [])], errors = [...(s.errors || [])];
   for(const f of [g, ...g.others]){
-    try{ parsed.push({name: f.name, ...parseGenericCsv(g.header, f.rows, g.m), format: 'generic'}); }catch(e){ errors.push(`${f.name}：${e.message}`); }
+    try{ parsed.push({name: f.name, ...parseGenericCsv(g.header, f.rows, g.m), format: 'generic', table: {header: g.header, rows: f.rows, sig: g.sig}}); }catch(e){ errors.push(`${f.name}：${e.message}`); }
   }
   const maps = csvMaps(); maps[g.sig] = g.m;
   try{ saveJSON('csv_maps', maps); }catch(e){}
   impState = {pfId: p.id, busy: '整理中…'};
   renderImportPanel();
   await continueImport(p, parsed, errors);
+}
+// 從預覽回到欄位對應（記住的對應不對時重新設定）；其他檔案維持原本的解析結果
+function remapImport(){
+  const s = impState, first = s && s.parsed && s.parsed.find(f=>f.table);
+  if(!first) return;
+  const sig = first.table.sig, same = s.parsed.filter(f=>f.table && f.table.sig === sig), map = csvMaps()[sig];
+  impState = {pfId: s.pfId, busy: null, errors: s.errors, mapping: {name: first.name, ...first.table, m: Object.assign({}, map || guessGenericMap(first.table.header, first.table.rows)),
+    others: same.slice(1).map(f=>({name: f.name, rows: f.table.rows})), base: s.parsed.filter(f=>!same.includes(f))}};
+  renderImportPanel();
+}
+// 實際要匯入的紀錄：篩掉疑似重複（可以逐筆勾回來）與使用者取消勾選的
+// 回傳 {base: 篩選前, dup: Map(src → 對應到的現有交易), recs: 要匯入的, on(r)}
+function impChosen(){
+  const s = impState, p = portfolios.find(x=>x.id === s.pfId), base = impFiltered(), rate = fxState.rate || FX_DEFAULT;
+  const dup = findSimilarTxs(base.filter(r=>r.kind !== 'quote' && impCoinOk(s.coins[r.sym])).map(r=>({src: r.src, date: r.date, coin: s.coins[r.sym].id, side: r.side, qty: r.qty, price: r.priceUsd * (r.twd ? 1 : rate)})), p.txs, s.fileSrcs);
+  // 計價幣（#q）跟著它的成交一起
+  const on = r => { const k = r.src.replace(/#q$/, ''); return k in s.rowSet ? s.rowSet[k] : !dup.has(k); };
+  return {base, dup, on, recs: base.filter(on)};
 }
 function impFiltered(){
   const s = impState;
@@ -303,7 +322,12 @@ function renderImportPanel(){
   if(s.mapping){ renderMappingPanel(s); return; }
   const p = portfolios.find(x=>x.id === s.pfId);
   if(!p){ closeImport(); return; }
-  const recs = impFiltered();
+  const oldRows = box.querySelector('#imp-rows');
+  if(oldRows) s.rowsOpen = oldRows.open;
+  const pick = impChosen(), recs = pick.recs;
+  if(s.rowsOpen === undefined) s.rowsOpen = pick.dup.size > 0; // 有疑似重複時直接展開給使用者看
+  if(s.rowsDup === null) s.rowsDup = pick.dup.size > 0;
+  if(!pick.dup.size) s.rowsDup = false;
   const per = {};
   for(const r of recs){ const c = per[r.sym] || (per[r.sym] = {buy:0, sell:0, in:0, out:0, reward:0}); c[r.side]++; }
   const chosen = recs.filter(r=>impCoinOk(s.coins[r.sym]));
@@ -357,6 +381,19 @@ function renderImportPanel(){
                    s.sk.internal && `理財申購/贖回等內部搬移 ${s.sk.internal} 筆`, s.sk.trade && `帳戶明細裡的買賣 ${s.sk.trade} 筆（請用成交紀錄匯入）`,
                    s.dupFile && `檔案間重複 ${s.dupFile} 筆`, s.dupOld && `之前已匯入 ${s.dupOld} 筆`].filter(Boolean).join('、');
   const others = Object.entries(s.otherTypes).map(([k, v])=>`${esc(k)} ${v} 筆`).join('、');
+  // 逐筆預覽
+  const allRows = pick.base.filter(r=>r.kind !== 'quote' && impCoinOk(s.coins[r.sym])), rowList = allRows.filter(r=>!s.rowsDup || pick.dup.has(r.src));
+  const nDupSkip = [...pick.dup.keys()].filter(k=>!(s.rowSet[k])).length;
+  const rowsHtml = !allRows.length ? '' : `<details id="imp-rows" class="tx-details"${s.rowsOpen ? ' open' : ''}><summary>逐筆預覽（${allRows.length} 筆${pick.dup.size ? `，疑似重複 ${pick.dup.size} 筆` : ''}）</summary>
+    ${pick.dup.size ? `<div class="warn" style="font-size:13px;">有 ${pick.dup.size} 筆和已經記錄的交易很像（同幣種、同類型、日期相差不超過一天、數量幾乎一樣），${nDupSkip ? `其中 ${nDupSkip} 筆預設不匯入；確定是不同的交易請勾選` : '已全部勾選匯入'}。</div>
+    <label style="font-size:14px;"><input type="checkbox" data-imp-opt="rowsdup"${s.rowsDup ? ' checked' : ''}> 只看疑似重複的</label>` : ''}
+    <div class="table-wrap"><table class="tx-table"><thead><tr><th>匯入</th><th>時間</th><th>類型</th><th>幣種</th><th>數量</th><th>單價</th><th>手續費</th><th>狀態</th></tr></thead><tbody>
+    ${rowList.slice(0, s.rowsN).map(r=>{
+      const d = pick.dup.get(r.src), on = pick.on(r), cur = r.twd ? 'NT$ ' : 'US$ ';
+      return `<tr class="${on ? '' : 'imp-off'}"><td class="no-label imp-row-c"><input type="checkbox" data-imp-row="${s.recs.indexOf(r)}"${on ? ' checked' : ''} aria-label="匯入 ${esc(r.time)} ${esc(r.sym)}"></td><td data-label="時間">${esc(r.time)}</td><td data-label="類型">${TX_TYPES[r.side].label}</td><td data-label="幣種">${esc(r.sym)}</td>
+        <td data-label="數量">${M(fmtQty(r.qty))}</td><td data-label="單價">${r.priceUsd ? cur + fmtPrice(r.priceUsd, 'zh-TW') : '-'}</td><td data-label="手續費">${r.feeUsd ? M(cur + fmtMoney(r.feeUsd, 4)) : '-'}</td>
+        <td data-label="狀態" class="imp-state">${d ? `<span class="warn">疑似重複：${esc(d.date)} ${txTypeOf(d).label} ${M(fmtQty(d.qty))}（${TX_SOURCES[txSource(d)]}）</span>` : on ? '新紀錄' : '不匯入'}</td></tr>`; }).join('')}
+    </tbody></table></div>${rowList.length > s.rowsN ? `<button class="btn soft" data-imp-act="rows">再顯示 200 筆（還有 ${rowList.length - s.rowsN} 筆）</button>` : ''}</details>`;
   const first = all[0].date, last = all[all.length - 1].date;
   const notes = [];
   if(nTrade){
@@ -391,8 +428,10 @@ function renderImportPanel(){
     <div class="table-wrap"><table>
       <thead><tr><th>匯入</th><th>代號</th><th>對應幣種（CoinGecko ID）</th><th>筆數</th><th>目前持有</th><th>匯入後持有</th><th>提醒</th></tr></thead>
       <tbody>${rows}</tbody></table></div>
+    ${rowsHtml}
     <ul class="muted" style="font-size:13px;margin:6px 0;padding-left:20px;">${notes.map(x=>`<li>${x}</li>`).join('')}</ul>
     <button class="btn" data-imp-act="ok"${chosen.length ? '' : ' disabled'}>確認匯入（${chosen.length} 筆）</button>
+    ${s.parsed.some(f=>f.table) ? '<button class="btn soft" data-imp-act="remap">重新設定欄位對應</button>' : ''}
     <button class="btn soft" data-imp-act="cancel">取消</button>`;
 }
 function onImportPanelChange(e){
@@ -406,8 +445,10 @@ function onImportPanelChange(e){
     o.auto = true; // 使用者自己選的
     if(impIdOk(o.id)) o.include = true;
   }
+  else if(t.dataset.impRow) s.rowSet[s.recs[t.dataset.impRow].src] = t.checked;
   else if(t.dataset.impOpt){
     const k = t.dataset.impOpt;
+    if(k === 'rowsdup') s.rowsDup = t.checked;
     if(k === 'from' || k === 'to') s[k] = t.value;
     else if(k === 'transfer') s.includeTransfer = t.checked;
     else if(k === 'reward') s.includeReward = t.checked;
@@ -430,7 +471,7 @@ async function confirmImport(){
   if(!s || s.busy) return;
   const p = portfolios.find(x=>x.id === s.pfId);
   if(!p || curPf() !== p){ closeImport(); return; }
-  const filtered = impFiltered();
+  const filtered = impChosen().recs;
   const bad = Object.entries(s.coins).filter(([sym, o])=>o.include && !impCoinOk(o) && filtered.some(r=>r.sym === sym)).map(x=>x[0]);
   if(bad.length){ alert(`請先替這些代號選擇正確的幣種，或取消勾選：${bad.join('、')}`); return; }
   const recs = filtered.filter(r=>impCoinOk(s.coins[r.sym]));

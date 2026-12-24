@@ -272,7 +272,7 @@ function analysisKey(kind){
     : JSON.stringify([day, v('bt-weights'), v('bt-days'), v('bt-th'), v('bt-fee'), analysisCur, activePf, curPf() ? curPf().target : null, v('bt-weights') === 'target' ? 0 : hold]);
 }
 const analysisStale = kind => { const d = anDone[kind]; return !d || d.key !== analysisKey(kind) || Date.now() - d.ts > (d.ok ? AN_TTL : AN_RETRY); };
-const analysisVisible = () => mainTab === 'analysis' || mainTab === 'all';
+const analysisVisible = () => tabOn('analysis');
 async function autoAnalysis(enter = false){
   if(!analysisVisible()) return;
   if(!allCoinIds().some(id=>totalQty(id) > 0 && priceOf(lastPrices, id).twd > 0)){ // 還沒有持倉或價格：等價格進來再算

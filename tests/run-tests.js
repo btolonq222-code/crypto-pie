@@ -59,7 +59,7 @@ const ctx = {
 ctx.window = ctx; ctx.globalThis = ctx; ctx.self = ctx;
 vm.createContext(ctx);
 // 和 index.html 的 APP_FILES 同樣的順序
-for(const f of ['calc.js', 'app.js', 'import.js', 'tx-tools.js', 'analysis.js', 'overview.js', 'insight.js', 'accounts.js']) vm.runInContext(src(f), ctx, {filename: f});
+for(const f of ['calc.js', 'app.js', 'import.js', 'tx-tools.js', 'analysis.js', 'overview.js', 'insight.js', 'kline.js', 'accounts.js']) vm.runInContext(src(f), ctx, {filename: f});
 const run = code => vm.runInContext(code, ctx);
 
 // ---------- 小型測試框架（支援 async 測試，依序執行） ----------
@@ -273,6 +273,8 @@ test('CSV 解析：引號、逗號、換行', ()=>{
 
 require('./more-tests.js')({test, section, run, eq, near, ok, setPortfolio});
 
+let finished = false;
+process.on('exit', ()=>{ if(!finished){ console.log('\n✗ 測試沒有跑完：有一項在等待永遠不會完成的工作'); process.exitCode = 1; } });
 (async()=>{
   for(const [name, fn] of queue){
     if(name === null){ console.log(fn); continue; }
@@ -280,5 +282,6 @@ require('./more-tests.js')({test, section, run, eq, near, ok, setPortfolio});
     catch(e){ fail++; console.log('  ✗ ' + name + '\n      ' + (e && e.message || e)); }
   }
   console.log(`\n${pass} 通過，${fail} 失敗`);
+  finished = true;
   process.exit(fail ? 1 : 0);
 })();
