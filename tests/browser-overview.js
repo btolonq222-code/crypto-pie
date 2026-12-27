@@ -231,7 +231,7 @@ runSuite(async ({ORIGIN, send, ev, navigate, waitFor, check, assert, eqv, sleep}
   await check('隱藏金額時 KPI、健康度、復原提示都不露出金額', async ()=>{
     await ev(`togglePrivacy()`);
     const t = await ev(`document.getElementById('kpi-grid').textContent + document.getElementById('summary').textContent`);
-    assert(t.includes('****') && !/812,500|25,000/.test(t), t);
+    assert(t.includes('•••') && !/812,500|25,000/.test(t), t);
     await ev(`togglePrivacy()`);
   });
   await check('手機版：沒有橫向溢出', async ()=>{

@@ -253,7 +253,7 @@ function notePush(ch, ok, msg){
 }
 function triggerLogHtml(){
   if(!triggerLog.length) return '<div class="muted" style="font-size:13px;">還沒有觸發過提醒、推播或餘額同步。</div>';
-  const line = x => `<li><span class="muted">${fmtTime(x.ts)}</span> <span class="tag-chip">${LOG_KINDS[x.kind] || '其他'}${x.src ? '・' + esc(x.src) : ''}</span> ${esc(privacyOn && x.mask ? x.mask : x.text)}</li>`;
+  const line = x => `<li><span class="muted">${fmtTime(x.ts)}</span> <span class="tag-chip">${LOG_KINDS[x.kind] || '其他'}${x.src ? '・' + esc(x.src) : ''}</span> ${esc(privacyOn && x.mask ? screenText(x.mask) : x.text)}</li>`;
   return `<ul class="log-list">${triggerLog.slice(0, 15).map(line).join('')}</ul>`;
 }
 

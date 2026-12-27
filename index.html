@@ -17,11 +17,13 @@
       try { t = localStorage.getItem('theme'); } catch(e) {}
       if(!t) t = window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
       document.documentElement.dataset.theme = t;
+      // 上鎖啟用時，從一開始就蓋住畫面，解鎖後才顯示
+      try { if(localStorage.getItem('lock_on') === '1') document.documentElement.classList.add('locked'); } catch(e) {}
     })();
   </script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3"></script>
   <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-datalabels@2.2.0"></script>
-  <link rel="stylesheet" href="app.css?v=13">
+  <link rel="stylesheet" href="app.css?v=14">
 </head>
 <body>
   <div class="container">
@@ -29,7 +31,8 @@
       <h2>加密貨幣資產配置圓餅圖（TWD 計價版）</h2>
       <div class="top-actions">
         <select id="pf-select" onchange="switchPortfolio(this.value)" aria-label="投資組合" title="投資組合"></select>
-        <button id="privacy-toggle" class="btn soft" onclick="togglePrivacy()" aria-pressed="false" title="把金額與數量換成 ****，方便截圖">🙈 隱藏金額</button>
+        <button id="privacy-toggle" class="btn soft" onclick="togglePrivacy()" aria-pressed="false" title="把金額與數量換成 •••（資料沒有上鎖，只是暫時不顯示）">👁 隱藏金額</button>
+        <button id="lock-btn" class="btn soft" onclick="onLockButton()">🔒 上鎖</button>
         <button id="theme-toggle" class="btn soft" onclick="toggleTheme()" aria-pressed="false">🌙 深色</button>
         <button id="settings-toggle" class="btn soft" onclick="toggleSettings()" aria-expanded="false" aria-controls="settings-panel">⚙ 設定／備份</button>
       </div>
@@ -66,6 +69,7 @@
     <div class="toolbar">
       <div class="group">
         <button class="btn" style="background:#ffb300;color:#333;" onclick="exportData()">匯出</button>
+        <button class="btn soft" onclick="openEncExport()">加密匯出</button>
         <button class="btn" style="background:#388e3c;" onclick="document.getElementById('import-input').click()">匯入</button>
         <input type="file" id="import-input" accept=".json,application/json" onchange="importData(event)">
         <select id="csv-export" onchange="exportCSV(this.value); this.value='';" title="匯出成 Excel 可開啟的 CSV" aria-label="匯出 CSV">
@@ -78,6 +82,20 @@
         </select>
         <button class="btn soft" id="sync-toggle" onclick="toggleSyncPanel()">☁ 雲端同步</button>
       </div>
+    </div>
+    <div class="section-box" id="lock-panel" style="margin-bottom:10px;">
+      <label><input type="checkbox" id="lock-on"> <b>上鎖保護</b></label> <span id="lock-state" class="muted" role="status" aria-live="polite"></span>
+      <div class="muted" style="font-size:13px;">保護的是<b>這台裝置</b>上的畫面與資料：本機資料用 AES-256 加密，解鎖後才讀得到。不包含已下載的檔案、已開啟的報表分頁、雲端 Gist（請另設加密密碼）和 Worker 上的提醒設定。<b>忘記解鎖密碼而且生物辨識也不能用時，加密的資料無法還原</b>，只能清除後重新輸入或從備份還原，請先匯出加密備份。</div>
+      <div id="lock-opts" hidden>
+        <div class="alert-form" style="margin-top:8px;">
+          <label>閒置 <select id="lock-idle" aria-label="閒置多久自動上鎖"><option value="1">1 分鐘</option><option value="3">3 分鐘</option><option value="5">5 分鐘</option><option value="10">10 分鐘</option><option value="15">15 分鐘</option><option value="30">30 分鐘</option><option value="60">60 分鐘</option></select> 自動上鎖</label>
+          <label>切換到背景時 <select id="lock-bg" aria-label="切換到背景時"><option value="now">立即遮住並上鎖</option><option value="idle">立即遮住，閒置時間到才上鎖</option></select></label>
+        </div>
+        <div class="alert-form"><button class="btn" id="lock-bio-set" onclick="openBioManage()"></button><button class="btn soft" id="lock-bio-del" onclick="openBioRemove()">停用生物辨識</button><button class="btn soft" onclick="openPassChange()">變更解鎖密碼</button></div>
+        <div id="lock-bio-state" class="muted" style="font-size:13px;"></div>
+      </div>
+      <div id="lock-worker" class="muted" style="font-size:13px;margin-top:4px;"></div>
+      <div style="margin-top:8px;"><label><input type="checkbox" id="privacy-pct"> 「隱藏金額」時保留百分比</label></div>
     </div>
     <div class="toolbar">
       <div class="group">自動備份：
@@ -270,7 +288,7 @@
         <details id="tx-report-wrap" class="tx-details" hidden><summary>年度報表（可列印成 PDF）</summary>
           <div class="alert-form"><label>年度 <select id="report-year"></select></label>
             <button class="btn" onclick="openAnnualReport()">產生報表</button>
-            <label><input type="checkbox" id="report-mask"> 隱藏金額（金額與數量換成 ****，只留百分比）</label>
+            <label><input type="checkbox" id="report-mask"> 隱藏金額（金額與數量換成 •••，只留百分比）</label>
             <span class="muted" style="font-size:13px;">所有投資組合合計；會開新視窗，可以用瀏覽器「列印 → 另存為 PDF」。</span></div></details>
         <details id="tx-tax-wrap" class="tx-details" hidden><summary>台灣報稅輔助（財產交易所得／海外所得）</summary><div id="tx-tax"></div></details>
         <div id="tx-filter-wrap" data-toc="交易明細（搜尋、篩選）">
@@ -560,6 +578,20 @@
     </div>
     </div>
   </div>
+  <div id="lock-screen" role="region" aria-label="已上鎖" hidden>
+    <div class="lock-card">
+      <div class="lock-icon" aria-hidden="true">🔒</div>
+      <h3>已上鎖</h3>
+      <form id="lock-form" hidden>
+        <button type="button" class="btn" id="lock-bio" hidden></button>
+        <p id="lock-nobio" class="muted" hidden>這台裝置沒有設定生物辨識，請輸入解鎖密碼。</p>
+        <input type="password" id="lock-pass" data-secret="1" placeholder="解鎖密碼或 PIN" aria-label="解鎖密碼或 PIN" autocomplete="current-password">
+        <button type="submit" class="btn soft" id="lock-submit">用密碼解鎖</button>
+        <button type="button" class="lock-link" id="lock-forgot">忘記密碼？</button>
+      </form>
+      <p id="lock-msg" role="status" aria-live="polite"></p>
+    </div>
+  </div>
   <button id="toc-back" class="btn">↑ 目錄</button>
   <div id="undo-toast" role="status" aria-live="polite" hidden></div>
   <div id="alert-banner" role="region" aria-label="通知" aria-live="polite"></div>
@@ -571,21 +603,122 @@
     // 寫入時先更新記憶體、再非同步寫進 IndexedDB；IndexedDB 不能用時（例如隱私模式限制）整個退回 localStorage。
     const STORE = (() => {
       const KEYS = new Set(['portfolios', 'asset_history', 'btc_history', 'fx_hist', 'cg_coins_list', 'last_prices', 'last_import', 'pf_snapshots', 'hist_px']);
+      // 上鎖保護啟用時要加密的項目（含平常放 localStorage 的）；其他都是公開資料（幣種清單、匯率、BTC 價格）或外觀偏好。
+      // 新增用 loadJSON / saveJSON 存的 key 時，要加到這裡或測試裡的公開清單（tests/more-tests.js 會檢查）
+      const SECRET = new Set(['portfolios', 'asset_history', 'last_prices', 'last_import', 'pf_snapshots', 'hist_px',
+        'cryptos_holding', 'holding', 'price_alerts', 'coin_floors', 'exec_log', 'exec_tax_warned', 'dca_plans', 'dca_notified', 'flow_events', 'manual_base', 'jump_ok', 'opening_batches',
+        'wallets', 'acct_balances', 'acct_notified', 'exch_keys', 'exch_keys_enc', 'exch_proxy', 'sol_rpc', 'push_cfg', 'push_last', 'worker_cfg', 'sync_cfg', 'sync_info', 'sync_state', 'trigger_log',
+        'scenarios', 'goal_cfg', 'tax_cfg', 'rebal_cfg', 'coin_cats', 'csv_maps', 'extra_coin_info', 'kline_opened', 'alert_groups_open', 'ind_cache', 'tvSymbolCache']);
       const mem = new Map();
       let db = null, bc = null, failed = false;
+      // 上鎖保護：enc = {key: 資料金鑰, paused: 轉換中先不寫}；密文放 IndexedDB 的 enc（一項一筆），設定放 kv 的 lock_meta
+      let enc = null, meta = null;
+      const dirty = new Set(), lost = new Set(), plainPuts = new Set();
+      let pumping = null;
+      const isEnc = k => !!enc && SECRET.has(k), LSE = k => 'cpenc:' + k;
+      const say = m => { if(bc) try{ bc.postMessage(m); }catch(e){} };
       const S = {
-        ready: false,
-        handles: k => S.ready && KEYS.has(k),
+        ready: false, SECRET, KEYS,
+        handles: k => S.ready && (KEYS.has(k) || isEnc(k)),
         get: k => mem.has(k) ? mem.get(k) : null,
         set(k, str){
           mem.set(k, str);
           put(k, str);
-          if(bc) try{ bc.postMessage({k, v: str}); }catch(e){}
+          if(!isEnc(k)) say({k, v: str}); // 加密的項目寫完密文後才通知（見 pump）
         },
         remove(k){
           mem.delete(k);
           put(k, undefined);
-          if(bc) try{ bc.postMessage({k, v: null}); }catch(e){}
+          if(!isEnc(k)) say({k, v: null});
+        },
+        locked: () => !!enc,          // 上鎖保護是否啟用（執行到這裡代表已解鎖）
+        lockMeta: () => meta,
+        tell: cmd => say({cmd}),
+        // 等所有寫入完成；有任何一項沒寫成功回傳 false
+        async flush(){
+          for(const k of lost) dirty.add(k);
+          lost.clear();
+          await Promise.all([...plainPuts]);
+          if(enc && !enc.paused){ pump(); while(pumping) await pumping; }
+          return !lost.size;
+        },
+        // 只改指定的欄位，從資料庫裡最新的設定改起（其他分頁可能剛換過密碼）
+        async saveMeta(patch){
+          let m = null;
+          await txDone(['kv'], t => { const kv = t.objectStore('kv'), q = kv.get('lock_meta'); q.onsuccess = () => { if(q.result){ m = Object.assign(q.result, patch); kv.put(m, 'lock_meta'); } }; });
+          if(!m) throw new Error('上鎖保護已經停用');
+          meta = m; say({cmd: 'meta', m});
+        },
+        // 啟用上鎖：全部加密並驗證解得開之後，在同一個交易裡寫入密文、刪除明文；中途失敗就維持原狀
+        async lockOn(key, m){
+          if(!S.ready || enc) throw new Error('目前無法啟用');
+          await Promise.all([...plainPuts]);
+          const added = [];
+          for(const k of SECRET){
+            if(KEYS.has(k)) continue;
+            const v = localStorage.getItem(k);
+            if(v !== null){ mem.set(k, v); added.push(k); }
+          }
+          enc = {key, paused: true}; // 從這裡開始的修改先記在 dirty
+          try{
+            const recs = await Promise.all([...SECRET].filter(k => mem.has(k)).map(async k => {
+              const v = mem.get(k), r = await LOCK.seal(key, k, v);
+              if(await LOCK.open(key, k, r) !== v) throw new Error('加密驗證失敗：' + k);
+              return [k, r];
+            }));
+            await upgrade();
+            await txDone(['kv', 'enc'], t => {
+              const kv = t.objectStore('kv'), en = t.objectStore('enc');
+              en.clear();
+              for(const [k, r] of recs) en.put(r, k);
+              for(const k of SECRET) kv.delete(k);
+              kv.put(m, 'lock_meta');
+            });
+          }catch(e){
+            const d = [...dirty];
+            dirty.clear(); enc = null;
+            if(!alive()) await open().then(x => { if(x) use(x); });
+            for(const k of d) if(!KEYS.has(k)){ if(mem.has(k)) localStorage.setItem(k, mem.get(k)); else localStorage.removeItem(k); }
+            for(const k of new Set([...added, ...d])) if(!KEYS.has(k)) mem.delete(k);
+            for(const k of d) if(KEYS.has(k)) put(k, mem.has(k) ? mem.get(k) : undefined);
+            throw e;
+          }
+          meta = m;
+          localStorage.setItem('lock_on', '1');
+          dropPlain();
+          enc.paused = false;
+          pump();
+          say({cmd: 'reload'}); // 其他分頁還握有未加密的資料，重新載入後要解鎖
+        },
+        // 停用上鎖：先把明文寫回原本的位置，再刪掉密文
+        async lockOff(){
+          if(!enc) return;
+          if(!await S.flush()) throw new Error('有資料還沒寫入，請稍後再試');
+          enc.paused = true;
+          const small = [...SECRET].filter(k => !KEYS.has(k));
+          try{
+            for(const k of small) if(mem.has(k)) localStorage.setItem(k, mem.get(k));
+            await txDone(['kv', 'enc'], t => {
+              const kv = t.objectStore('kv');
+              for(const k of SECRET) if(KEYS.has(k) && mem.has(k)) kv.put(mem.get(k), k);
+              kv.delete('lock_meta');
+              t.objectStore('enc').clear();
+            });
+          }catch(e){
+            for(const k of small) localStorage.removeItem(k);
+            enc.paused = false; pump();
+            throw e;
+          }
+          const d = [...dirty];
+          dirty.clear(); enc = null; meta = null;
+          localStorage.removeItem('lock_on');
+          for(const k of SECRET) localStorage.removeItem(LSE(k));
+          for(const k of d){
+            if(KEYS.has(k)) put(k, mem.has(k) ? mem.get(k) : undefined);
+            else if(mem.has(k)) localStorage.setItem(k, mem.get(k)); else localStorage.removeItem(k);
+          }
+          for(const k of small) mem.delete(k);
+          say({cmd: 'reload'});
         },
         // 回傳 {idb: 是否使用 IndexedDB, bytes: 記憶體中這些資料的大約大小, quota, usage}
         async info(){
@@ -614,30 +747,112 @@
         }catch(e2){ console.warn('localStorage 也存不下', e2); }
       }
       function put(k, str){
+        if(isEnc(k)){ dirty.add(k); pump(); return; }
+        // 別的分頁剛啟用上鎖、這個分頁還是舊狀態：不能再寫入未加密的資料
+        if(SECRET.has(k) && localStorage.getItem('lock_on') === '1'){ location.reload(); return; }
+        let done;
+        const p = new Promise(r => { done = r; });
+        plainPuts.add(p);
+        const end = () => { plainPuts.delete(p); done(); };
         try{
           const tx = db.transaction('kv', 'readwrite');
           const st = tx.objectStore('kv');
           if(str === undefined) st.delete(k); else st.put(str, k);
-          tx.onerror = tx.onabort = () => fallback(k, str, tx.error);
+          tx.onerror = tx.onabort = () => { fallback(k, str, tx.error); end(); };
           // 寫進 IndexedDB 之後，localStorage 裡的舊副本就不需要了
-          tx.oncomplete = () => { try{ localStorage.removeItem(k); setPending(k, false); }catch(e){} };
-        }catch(e){ fallback(k, str, e); }
+          tx.oncomplete = () => { try{ localStorage.removeItem(k); setPending(k, false); }catch(e){} end(); };
+        }catch(e){ fallback(k, str, e); end(); }
+      }
+      // 執行一個 IndexedDB 交易，真的寫入（complete）才算成功
+      function txDone(stores, fn){
+        return new Promise((res, rej) => {
+          const t = db.transaction(stores, 'readwrite');
+          t.oncomplete = () => res();
+          t.onerror = t.onabort = () => rej(t.error || new Error('寫入 IndexedDB 失敗'));
+          fn(t);
+        });
+      }
+      // 把改過的項目加密後寫入；一次處理一批，同一項連續修改只寫最後的內容。
+      // IndexedDB 寫不進去時，密文（不是明文）改放 localStorage 的 cpenc:<key>，下次解鎖時優先採用
+      function pump(){
+        if(pumping || !enc || enc.paused || !dirty.size) return;
+        pumping = (async () => {
+          while(enc && !enc.paused && dirty.size){
+            const ks = [...dirty], key = enc.key;
+            dirty.clear();
+            let recs = null;
+            try{
+              recs = await Promise.all(ks.map(async k => [k, mem.has(k) ? await LOCK.seal(key, k, mem.get(k)) : null]));
+              await txDone(['enc'], t => { const st = t.objectStore('enc'); for(const [k, r] of recs) if(r) st.put(r, k); else st.delete(k); });
+              for(const [k, r] of recs){ try{ localStorage.removeItem(LSE(k)); }catch(e){} say({k, r}); }
+            }catch(e){
+              console.warn('加密資料寫入 IndexedDB 失敗，密文改存 localStorage', e);
+              failed = true;
+              for(const k of ks){
+                const r = recs && recs.find(x => x[0] === k);
+                try{ if(!r) throw e; localStorage.setItem(LSE(k), JSON.stringify(r[1] && LOCK.pack(r[1]))); }catch(e2){ lost.add(k); }
+              }
+            }
+          }
+        })().finally(() => { pumping = null; pump(); });
+      }
+      // 密文已經存好，刪掉 localStorage 裡的明文
+      function dropPlain(){ for(const k of SECRET){ try{ localStorage.removeItem(k); setPending(k, false); }catch(e){} } }
+      const alive = () => { try{ db.transaction('kv', 'readonly'); return true; }catch(e){ return false; } };
+      function use(x){
+        db = x;
+        // 其他分頁要啟用上鎖（升級資料庫）：讓出連線並重新載入
+        db.onversionchange = () => { db.close(); location.reload(); };
+      }
+      // 啟用上鎖時把資料庫升到新版：舊版網頁（例如離線快取）打不開新版資料庫，會停在錯誤畫面，
+      // 不會把加密過的資料當成「沒有資料」而重新建立空的投資組合
+      function upgrade(){
+        if(db.objectStoreNames.contains('enc')) return Promise.resolve();
+        const v = db.version + 1;
+        db.close();
+        return new Promise((res, rej) => {
+          const r = indexedDB.open('crypto-pie', v);
+          r.onupgradeneeded = () => makeStores(r.result, true);
+          r.onsuccess = () => { use(r.result); res(); };
+          r.onerror = () => rej(r.error || new Error('無法升級資料庫'));
+        });
+      }
+      function makeStores(d, withEnc){ for(const n of withEnc ? ['kv', 'enc'] : ['kv']) if(!d.objectStoreNames.contains(n)) d.createObjectStore(n); }
+      // 解鎖後讀出全部密文；有任何一項解不開就停下來，不用不完整的資料啟動
+      async function readSecrets(key){
+        const recs = await readAll('enc');
+        for(const k of SECRET){
+          let ls = null, r = recs.get(k);
+          try{ ls = localStorage.getItem(LSE(k)); }catch(e){}
+          if(ls !== null){ const p = JSON.parse(ls); r = p && LOCK.unpack(p); dirty.add(k); }
+          if(!r) continue;
+          try{ mem.set(k, await LOCK.open(key, k, r)); }
+          catch(e){ const err = new Error(k); err.lockMsg = `有一項加密資料（${k}）解不開，可能已損壞。為了避免覆蓋，網頁先停止載入。`; throw err; }
+        }
+      }
+      // 清除這台裝置的資料（忘記密碼時，使用者在頁內確認後才會呼叫）
+      async function wipe(){
+        await txDone(['kv', 'enc'], t => { t.objectStore('kv').clear(); t.objectStore('enc').clear(); });
+        dropPlain();
+        for(const k of SECRET) localStorage.removeItem(LSE(k));
+        for(const k of ['lock_on', 'lock_fail', 'active_portfolio', 'local_updated_at', 'worker_cfg_hash', 'last_auto_backup_date', 'last_backup', 'alert_checked', 'push_daily_last', 'cg_coins_list_ts', 'acct_auto']) localStorage.removeItem(k);
+        say({cmd: 'reload'});
       }
       function open(){
         return new Promise(res => {
           if(!('indexedDB' in window)) return res(null);
           const timer = setTimeout(() => res(null), 15000);
           try{
-            const r = indexedDB.open('crypto-pie', 1);
-            r.onupgradeneeded = () => r.result.createObjectStore('kv');
+            const r = indexedDB.open('crypto-pie'); // 不指定版本：啟用過上鎖的資料庫版本較新
+            r.onupgradeneeded = () => makeStores(r.result, false);
             r.onsuccess = () => { clearTimeout(timer); res(r.result); };
             r.onerror = r.onblocked = () => { clearTimeout(timer); res(null); };
           }catch(e){ clearTimeout(timer); res(null); }
         });
       }
-      function readAll(){
+      function readAll(name = 'kv'){
         return new Promise((res, rej) => {
-          const tx = db.transaction('kv', 'readonly'), st = tx.objectStore('kv');
+          const tx = db.transaction(name, 'readonly'), st = tx.objectStore(name);
           const out = new Map();
           const rq = st.openCursor();
           rq.onsuccess = () => { const c = rq.result; if(c){ out.set(c.key, c.value); c.continue(); } else res(out); };
@@ -648,13 +863,47 @@
       // 否則會當成新使用者建立空的投資組合，之後還可能蓋掉 IndexedDB 裡的資料。
       const migrated = () => { try{ return localStorage.getItem('store_idb') === '1'; }catch(e){ return false; } };
       S.init = async () => {
-        db = await open();
+        // 其他分頁寫入時同步更新記憶體；上鎖保護的開關、手動上鎖也會通知
+        if('BroadcastChannel' in window){
+          bc = new BroadcastChannel('crypto-pie-store');
+          bc.onmessage = async e => {
+            const d = e.data || {};
+            if(d.cmd === 'reload'){ location.reload(); return; }
+            if(d.cmd === 'meta'){ if(enc) meta = d.m; return; }
+            if(d.cmd === 'lock'){ if(enc && typeof lockNow === 'function') lockNow(); return; }
+            if(!S.ready || !d.k) return;
+            if(isEnc(d.k)){
+              if(!('r' in d) || dirty.has(d.k)) return;
+              try{ const v = d.r ? await LOCK.open(enc.key, d.k, d.r) : null; if(dirty.has(d.k)) return; if(v === null) mem.delete(d.k); else mem.set(d.k, v); }catch(err){}
+              return;
+            }
+            if(!KEYS.has(d.k) || !('v' in d)) return;
+            if(d.v === null) mem.delete(d.k); else mem.set(d.k, d.v);
+          };
+        }
+        const conn = await open();
+        if(conn) use(conn);
         if(!db){ if(migrated()) throw new Error('無法開啟 IndexedDB'); return; }
         let stored;
         try{ stored = await readAll(); }
         catch(e){ db = null; if(migrated()) throw e; console.warn('IndexedDB 讀取失敗，改用 localStorage', e); return; }
+        const m = stored.get('lock_meta');
+        if(m){
+          if(typeof LOCK === 'undefined'){ const e = new Error('lock'); e.lockMsg = '上鎖保護的程式檔（lock.js）沒有載入成功，無法解鎖。資料沒有遺失，請確認網路連線或防毒軟體後重新整理。'; throw e; }
+          localStorage.setItem('lock_on', '1');
+          const key = await lockGate(m, wipe);
+          await readSecrets(key);
+          meta = m; enc = {key, paused: false};
+          // 沒有密文、卻有明文的項目（例如其他版本寫入的）：收進來加密；已有密文的以密文為準
+          for(const k of SECRET){
+            if(mem.has(k)) continue;
+            const v = localStorage.getItem(k) ?? (typeof stored.get(k) === 'string' ? stored.get(k) : null);
+            if(v !== null){ mem.set(k, v); dirty.add(k); }
+          }
+        }else{ try{ localStorage.removeItem('lock_on'); }catch(e){} document.documentElement.classList.remove('locked'); }
         const pend = new Set(pending());
         for(const k of KEYS){
+          if(isEnc(k)) continue;
           let ls = null;
           try{ ls = localStorage.getItem(k); }catch(e){}
           const idbVal = stored.has(k) && typeof stored.get(k) === 'string' ? stored.get(k) : null;
@@ -663,25 +912,29 @@
           if(use !== null) mem.set(k, use);
         }
         S.ready = true;
+        if(enc){
+          pump();
+          if(await S.flush()){
+            dropPlain();
+            const left = [...SECRET].filter(k => stored.has(k));
+            if(left.length) await txDone(['kv'], t => { for(const k of left) t.objectStore('kv').delete(k); });
+          }
+        }
         for(const k of KEYS){
+          if(isEnc(k)) continue;
           try{
             if(localStorage.getItem(k) === null) continue;
             if(mem.has(k)) put(k, mem.get(k)); else localStorage.removeItem(k);
           }catch(e){}
         }
         try{ localStorage.setItem('store_idb', '1'); }catch(e){}
-        // 其他分頁寫入時同步更新記憶體
-        if('BroadcastChannel' in window){
-          bc = new BroadcastChannel('crypto-pie-store');
-          bc.onmessage = e => { const d = e.data || {}; if(!KEYS.has(d.k)) return; if(d.v === null) mem.delete(d.k); else mem.set(d.k, d.v); };
-        }
         try{ if(navigator.storage && navigator.storage.persist) navigator.storage.persist(); }catch(e){}
       };
       return S;
     })();
     // 讀完 IndexedDB 再依序載入 calc.js（計算核心）與 app.js（主程式）；
     // 資料已經搬進 IndexedDB 卻打不開時，停下來提示，不要用空資料啟動
-    const APP_VER = '13'; // 改了任何 .js / app.css 時一起調高，避免瀏覽器快取到舊檔
+    const APP_VER = '14'; // 改了任何 .js / app.css 時一起調高，避免瀏覽器快取到舊檔
     // 依序載入：calc.js（計算核心）→ app.js（主程式）→ 各功能檔；全部載入後才啟動 initApp
     const APP_FILES = ['calc.js', 'app.js', 'import.js', 'tx-tools.js', 'analysis.js', 'overview.js', 'insight.js', 'kline.js', 'plan.js'];
     // 可選：載入失敗（網路或防毒軟體誤判攔截）時照常啟動，只有帳戶同步不能用
@@ -692,6 +945,8 @@
       box.style.cssText = 'position:fixed;inset:0;z-index:999;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:20px;';
       box.innerHTML = '<div style="background:#fff;color:#222;max-width:460px;padding:20px 24px;border-radius:12px;line-height:1.6;">' + html +
         '<br><button style="margin-top:10px;padding:6px 14px;" onclick="location.reload()">重新整理</button></div>';
+      document.documentElement.classList.remove('locked'); // 錯誤訊息要看得到（這時還沒有載入任何資料）
+      document.getElementById('lock-screen').hidden = true;
       document.body.appendChild(box);
     }
     function loadScript(src){
@@ -703,15 +958,18 @@
         document.body.appendChild(s);
       });
     }
-    STORE.init().then(() => APP_FILES.reduce((p, f) => p.then(() => loadScript(f)), Promise.resolve())
+    // lock.js 要先載入（資料有加密時，解鎖後才能讀）；沒啟用上鎖的人載入失敗也能照常使用
+    loadScript('lock.js').catch(e => console.warn('上鎖保護沒有載入', e)).then(() => STORE.init()).then(() => APP_FILES.reduce((p, f) => p.then(() => loadScript(f)), Promise.resolve())
       .then(() => Promise.all(OPTIONAL_FILES.map(f => loadScript(f).catch(e => console.warn('可選檔案載入失敗', f, e)))))
       .then(() => {
-      if(document.readyState === 'complete') initApp(); else window.addEventListener('load', initApp);
+      const start = () => { try{ initApp(); }finally{ if(typeof lockUncover === 'function') lockUncover(); } };
+      if(document.readyState === 'complete') start(); else window.addEventListener('load', start);
     }).catch(e => {
       console.error(e);
       showFatal('<b>程式檔案載入失敗</b><br>' + e.message + '。請確認網路連線後重新整理。');
     }), e => {
       console.error('儲存空間初始化失敗', e);
+      if(e.lockMsg){ showFatal('<b>無法讀取加密資料</b><br>' + e.lockMsg); return; }
       showFatal('<b>無法讀取瀏覽器資料庫（IndexedDB）</b><br>你的投資組合與歷史資料存在 IndexedDB，現在打不開，為了避免用空資料覆蓋，網頁先停止載入。' +
         '<br>請關掉其他開著這個網頁的分頁後重新整理；如果一直這樣，可以重新開啟瀏覽器再試。');
     });

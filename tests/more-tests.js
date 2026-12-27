@@ -833,7 +833,7 @@ module.exports = ({test, section, run, eq, near, ok, setPortfolio})=>{
     setPortfolio({id: 'p1', name: 'A', cryptos: ['bitcoin'], holding: {}, cost: {}, target: {}, txs: [{id: '1', date: '2024-01-02', coin: 'bitcoin', type: 'buy', qty: 1.2345, price: 765432, fee: 0}, {id: '2', date: '2024-02-02', coin: 'bitcoin', type: 'sell', qty: 0.2, price: 865432, fee: 0}]});
     const html = run(`annualReportHtml('2024', true)`), plain = run(`annualReportHtml('2024')`);
     ok(/173,086/.test(plain) && /1\.0345/.test(plain));
-    ok(!/\d{2,3},\d{3}|1\.0345/.test(html) && html.includes('****') && html.includes('已隱藏金額'), (html.match(/.{20}\d{2,3},\d{3}/) || [''])[0]);
+    ok(!/\d{2,3},\d{3}|1\.0345/.test(html) && html.includes('•••') && html.includes('已隱藏金額'), (html.match(/.{20}\d{2,3},\d{3}/) || [''])[0]);
     const r = run(`(()=>{ const sent = [], _s = globalThis.sendPush; globalThis.sendPush = t=>{ sent.push(t); return []; };
       lastPrices = {bitcoin: {usd: 25000, twd: 812345, chg24: 1, ts: Date.now()}}; dcaPlans = [normalizeDcaPlan({id: 'd', pfId: 'p1', coin: 'bitcoin', amount: 4321, freq: 'week', wd: 1, start: '2024-01-01'})];
       priceAlerts = [{id: 't', kind: 'total', op: 'above', cur: 'TWD', value: 654321, active: true}, {id: 'c', kind: 'coin', coin: 'bitcoin', op: 'above', cur: 'TWD', value: 700000, active: true}];
@@ -1032,5 +1032,51 @@ module.exports = ({test, section, run, eq, near, ok, setPortfolio})=>{
     run(`indErrAt = 0; apiFetch = async ()=>({ok: true, json: async()=>({data: [{asset: 'btc', time: new Date(Date.now() - 864e5).toISOString(), CapMVRVCur: '3.6'}]})})`);
     ok(await run(`ensurePlanData()`)); const h = run(`planDataHtml(priceAlerts[0])`); ok(/MVRV 3\.600/.test(h) && /資料日期/.test(h) && /Coin Metrics/.test(h) && /取得/.test(h));
     run(`checkAlerts(lastPrices, true); apiFetch = __f`); eq(run(`priceAlerts[0].active`), false); done();
+  });
+
+  section('上鎖保護與隱藏金額');
+  test('金鑰：600,000 次 PBKDF2，密碼與 PRF 都能拿回同一把；錯誤的回傳 null', async ()=>{
+    eq(await run(`(async()=>{
+      const c = await LOCK.create('correct-horse-9'), hex = u => [...u].join();
+      const a = await LOCK.unwrapPass(c.meta, 'correct-horse-9'), b = await LOCK.unwrapPass(c.meta, 'correct-horse-8');
+      const out = crypto.getRandomValues(new Uint8Array(32)), bio = await LOCK.wrapPrf(c.raw, out), bad = new Uint8Array(out); bad[0] ^= 1;
+      const p = await LOCK.unwrapPrf(bio, out), q = await LOCK.unwrapPrf(bio, bad);
+      return [c.meta.pass.iter, c.raw.length, hex(a) === hex(c.raw), b, hex(p) === hex(c.raw), q, JSON.stringify(c.meta).includes('correct')];
+    })()`), [600000, 32, true, null, true, null, false]);
+  });
+  test('資料加密往返；每次亂數不同；換項目名稱、換金鑰或改一個位元都解不開', async ()=>{
+    eq(await run(`(async()=>{
+      const k = await LOCK.dataKey(crypto.getRandomValues(new Uint8Array(32))), k2 = await LOCK.dataKey(crypto.getRandomValues(new Uint8Array(32)));
+      const s = JSON.stringify({持倉: 1.2345, x: '🔒'.repeat(50000)}), a = await LOCK.seal(k, 'portfolios', s), b = await LOCK.seal(k, 'portfolios', s);
+      const bad = async f => { try{ await f(); return false; }catch(e){ return true; } }, t = LOCK.unpack(LOCK.pack(a)); t.ct[5] ^= 1;
+      return [await LOCK.open(k, 'portfolios', LOCK.unpack(LOCK.pack(a))) === s, [...a.iv].join() !== [...b.iv].join(), a.iv.length, k.extractable,
+        await bad(()=>LOCK.open(k, 'wallets', a)), await bad(()=>LOCK.open(k2, 'portfolios', a)), await bad(()=>LOCK.open(k, 'portfolios', t))];
+    })()`), [true, true, 12, false, true, true, true]);
+  });
+  test('加密備份：往返、錯誤密碼、看不到內容', async ()=>{
+    eq(await run(`(async()=>{
+      const o = {version: 3, portfolios: [{id: 'p', name: '機密組合'}]}, e = await LOCK.encryptBackup(o, 'backup-pass'), txt = JSON.stringify(e);
+      let err = ''; try{ await LOCK.decryptBackup(e, 'wrong-pass'); }catch(x){ err = x.message; }
+      return [LOCK.isEncBackup(JSON.parse(txt)), LOCK.isEncBackup(o), /portfolios|機密/.test(txt), JSON.stringify(await LOCK.decryptBackup(JSON.parse(txt), 'backup-pass')) === JSON.stringify(o), /解不開/.test(err)];
+    })()`), [true, false, false, true, true]);
+  });
+  test('密碼強度與失敗等待時間遞增', ()=>{
+    eq(run(`['12345', '123456', '000000', '19900101', '294716', 'Tr7!kQz9', 'purple-tiger-Lamp-42'].map(p=>LOCK.strength(p).level)`), [-1, 0, 0, 0, 1, 2, 3]);
+    eq(run(`[1, 2, 3, 4, 5, 20].map(n=>LOCK.failWait(n) / 1000)`), [0, 0, 5, 10, 20, 900]);
+  });
+  test('每個會存資料的 key 都有分類：不是加密，就是列在公開清單', ()=>{
+    const fs = require('fs'), path = require('path'), root = path.join(__dirname, '..');
+    const secret = new Set([...fs.readFileSync(path.join(root, 'index.html'), 'utf8').match(/const SECRET = new Set\(\[([\s\S]*?)\]\)/)[1].matchAll(/'(\w+)'/g)].map(m=>m[1]));
+    const pub = new Set(['btc_history', 'fx_hist', 'cg_coins_list', 'usd2twdCache', 'table_sort', 'hist_view', 'backup_cfg', 'last_backup', 'alert_checked',
+      'theme', 'privacy_mode', 'privacy_pct', 'local_updated_at', 'cost_method', 'reward_basis', 'active_portfolio', 'apiProvider', 'cg_coins_list_ts', 'twd_default', 'alert_cur', 'auto_backup_enabled',
+      'last_auto_backup_date', 'main_tab', 'acct_auto', 'analysis_cur', 'pie_view', 'kline_mode', 'kline_int', 'kline_', 'kline_wall', 'kline_stable', 'push_daily_last', 'worker_cfg_hash', 'lock_fail', 'store_idb', 'store_pending', 'lock_on', 'binanceSymbolCache']);
+    const miss = [];
+    for(const f of fs.readdirSync(root).filter(f=>f.endsWith('.js') && f !== 'sw.js')) for(const m of fs.readFileSync(path.join(root, f), 'utf8').matchAll(/(?:loadJSON|saveJSON|loadRaw|saveRaw|localStorage\.(?:getItem|setItem))\('(\w+)'/g)) if(!secret.has(m[1]) && !pub.has(m[1])) miss.push(f + ':' + m[1]);
+    eq(miss, []);
+    ok(['portfolios', 'price_alerts', 'exch_keys', 'push_cfg', 'worker_cfg', 'sync_cfg', 'wallets', 'coin_floors', 'exec_log'].every(k=>secret.has(k)));
+  });
+  test('隱藏金額顯示 •••；百分比遮蔽；推播沿用 ****', ()=>{
+    eq(run(`(()=>{ const p = privacyOn; privacyOn = true; const r = [M('NT$ 123'), maskPct('獲利 +12.34%，偏離 1,234.5 個百分點，30 天'), pushText('買 ••• 個'), screenText('賣 **** 個')]; privacyOn = p; return r; })()`),
+      ['•••', '獲利 •••%，偏離 ••• 個百分點，30 天', '買 **** 個', '賣 ••• 個']);
   });
 };

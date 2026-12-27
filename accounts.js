@@ -193,7 +193,7 @@ async function decryptJson(o, pass){
   catch(e){ throw new Error('密碼不正確'); }
   return JSON.parse(new TextDecoder().decode(pt));
 }
-let exchProxy = localStorage.getItem('exch_proxy') || '';
+let exchProxy = loadRaw('exch_proxy') || '';
 let acctBal = loadJSON('acct_balances', {}) || {}; // 來源 id → {ts, ids:{CoinGecko ID: 數量}, unk:{代號: 數量}, err}
 let acctAuto = localStorage.getItem('acct_auto') === '1';
 let acctBusy = false;
@@ -334,13 +334,13 @@ async function fetchWalletBalance(w){
   return {[ch.coin]: v};
 }
 // 查 Solana 代幣用的 RPC：自己設定的優先，其次透過代理伺服器轉送官方節點
-let solRpc = localStorage.getItem('sol_rpc') || '';
+let solRpc = loadRaw('sol_rpc') || '';
 function solSplRpc(){ return solRpc || (exchProxy ? proxied('https://api.mainnet-beta.solana.com/') : ''); }
 function saveSolRpc(){
   const v = $('sol-rpc').value.trim();
   if(v && !/^https:\/\//.test(v)){ alert('RPC 網址要用 https:// 開頭。'); return; }
   solRpc = v;
-  if(v) localStorage.setItem('sol_rpc', v); else localStorage.removeItem('sol_rpc');
+  saveRaw('sol_rpc', v);
   $('acct-status').textContent = v ? 'Solana RPC 已儲存。' : '已清除 Solana RPC' + (exchProxy ? '，會透過代理伺服器查詢代幣。' : '。');
 }
 // 自訂代幣：查合約的 decimals()
@@ -577,10 +577,10 @@ function confirmAcctPreview(){
 function noticeAcctDiffs(){
   const l = accountDiffs(null, null), old = document.querySelector('#alert-banner [data-acct-diff]');
   const sig = JSON.stringify(l.map(x=>[x.pfId, x.coin, +x.to.toPrecision(8), +x.from.toPrecision(8)]));
-  if(!l.length){ if(old) old.remove(); localStorage.removeItem('acct_notified'); return; }
+  if(!l.length){ if(old) old.remove(); removeJSON('acct_notified'); return; }
   $('acct-status').textContent += `；有 ${l.length} 個幣和目前持有不同，按「預覽並套用」確認後才會修改`;
-  if((mainTab === 'accounts' && !document.hidden) || localStorage.getItem('acct_notified') === sig) return; // 正在看比對表就不用再跳通知
-  localStorage.setItem('acct_notified', sig);
+  if((mainTab === 'accounts' && !document.hidden) || loadRaw('acct_notified') === sig) return; // 正在看比對表就不用再跳通知
+  saveRaw('acct_notified', sig);
   if(old) old.remove();
   const item = document.createElement('div');
   item.className = 'banner-item';
@@ -689,7 +689,7 @@ function saveExchProxy(){
   const v = $('exch-proxy').value.trim();
   if(v && !/^https:\/\//.test(v)){ alert('代理伺服器網址要用 https:// 開頭。'); return; }
   exchProxy = v;
-  if(v) localStorage.setItem('exch_proxy', v); else localStorage.removeItem('exch_proxy');
+  saveRaw('exch_proxy', v);
   $('acct-status').textContent = v ? '代理伺服器已儲存。' : '已清除代理伺服器，交易所 API 會直接呼叫。';
 }
 function onAccountsClick(e){

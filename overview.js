@@ -4,7 +4,11 @@
 /* ================= KPI 與資料健康度 ================= */
 // 內容沒變就不重畫，避免每分鐘刷新時打斷鍵盤焦點
 // 隱藏金額時，產生含有實際金額的檔案或文字之前先問一次
-function okToReveal(what){ return !privacyOn || confirm(`目前是「隱藏金額」模式，但這份${what}會包含實際的金額與數量。要繼續嗎？`); }
+// 上鎖保護啟用時也要提醒：匯出的內容不在加密範圍內
+function okToReveal(what){
+  const why = [privacyOn ? '目前是「隱藏金額」模式' : '', lockReady() && STORE.locked() ? '上鎖保護不到匯出的內容' : ''].filter(Boolean).join('，而且');
+  return !why || confirm(`${why}，但這份${what}會包含實際的金額與數量，而且沒有加密。要繼續嗎？`);
+}
 function setHtml(el, html){ if(el._html !== html){ el._html = html; el.innerHTML = html; } }
 function viewChg24(view){
   const rows = view.rows.filter(r=>r.vTWD > 0 && r.chg24 !== null && r.chg24 > -100);
@@ -300,6 +304,53 @@ function toggleSettings(on, focusId){
   renderSyncOverview();
   if(focusId === 'sync' && $('sync-panel').hidden) toggleSyncPanel();
   (focusId === 'sync' ? $('sync-panel') : el).scrollIntoView({block: 'nearest'});
+}
+
+/* ================= 隱藏百分比 ================= */
+// 「隱藏金額」選擇連百分比一起隱藏時，直接在畫面的文字上遮（百分比散在各功能的文字裡），
+// 用 MutationObserver 跟著重畫；原文記在 pctOrig，取消時還原。網頁本身的說明文字（markStaticPct 記下的）不遮。
+const PCT_RE = /[+\-−]?\d[\d,]*(?:\.\d+)?(\s*(?:%|個百分點))/g;
+const maskPct = s => s.replace(PCT_RE, MASK + '$1');
+const pctStatic = new WeakSet(), pctOrig = new WeakMap(), PCT_ATTRS = ['title', 'aria-label'];
+let pctObs = null;
+function eachPct(root, fn){
+  if(root.nodeType === 3){ fn(root); return; }
+  if(root.nodeType !== 1) return;
+  const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  while(w.nextNode()) fn(w.currentNode);
+}
+const pctAttrEls = root => root.nodeType === 1 ? [root, ...root.querySelectorAll('[title*="%"], [aria-label*="%"]')] : [];
+function markStaticPct(){ eachPct(document.body, n=>{ if(n.data.includes('%')) pctStatic.add(n); }); pctAttrEls(document.body).forEach(el=>pctStatic.add(el)); }
+function maskPctNode(n){
+  if(pctStatic.has(n) || /^(SCRIPT|STYLE|TEXTAREA|OPTION)$/.test(n.parentNode ? n.parentNode.nodeName : '')) return;
+  const m = maskPct(n.data);
+  if(m !== n.data){ pctOrig.set(n, {raw: n.data, m}); n.data = m; }
+}
+function maskPctAttrs(el){
+  if(pctStatic.has(el)) return;
+  for(const a of PCT_ATTRS){ const v = el.getAttribute(a), m = v && maskPct(v); if(v && m !== v){ pctOrig.set(el, Object.assign(pctOrig.get(el) || {}, {[a]: {raw: v, m}})); el.setAttribute(a, m); } }
+}
+function watchPct(){
+  const on = pctHidden();
+  if(on === !!pctObs) return;
+  if(!on){
+    pctObs.disconnect(); pctObs = null;
+    eachPct(document.body, n=>{ const o = pctOrig.get(n); if(o && n.data === o.m) n.data = o.raw; pctOrig.delete(n); });
+    document.querySelectorAll('[title], [aria-label]').forEach(el=>{ const o = pctOrig.get(el); if(o) for(const a of PCT_ATTRS) if(o[a] && el.getAttribute(a) === o[a].m) el.setAttribute(a, o[a].raw); pctOrig.delete(el); });
+    return;
+  }
+  const scan = r => { eachPct(r, maskPctNode); pctAttrEls(r).forEach(maskPctAttrs); };
+  scan(document.body);
+  pctObs = new MutationObserver(l=>{ for(const m of l){ if(m.type === 'childList') m.addedNodes.forEach(scan); else if(m.type === 'attributes') maskPctAttrs(m.target); else maskPctNode(m.target); } });
+  pctObs.observe(document.body, {childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: PCT_ATTRS});
+}
+// 圖表裡的百分比（座標軸、提示框、圓餅圖標籤）；由 drawChart 呼叫
+function maskChartPct(cfg){
+  const wrap = (o, k) => { const f = o && o[k]; if(typeof f === 'function') o[k] = function(...a){ const r = f.apply(this, a); return typeof r === 'string' ? maskPct(r) : Array.isArray(r) ? r.map(x=>typeof x === 'string' ? maskPct(x) : x) : r; }; };
+  const op = cfg.options || {}, pl = op.plugins || {};
+  for(const s of Object.values(op.scales || {})) wrap(s.ticks, 'callback');
+  if(pl.tooltip && pl.tooltip.callbacks) for(const k of Object.keys(pl.tooltip.callbacks)) wrap(pl.tooltip.callbacks, k);
+  wrap(pl.datalabels, 'formatter');
 }
 
 /* ================= 敏感欄位：遮罩＋顯示切換 ================= */

@@ -133,7 +133,7 @@ runSuite(async ({ORIGIN, ONLINE, send, ev, navigate, waitFor, check, assert, eqv
   console.log('其他');
   await check('隱私模式與深色模式切換', async ()=>{
     await ev(`setTab('assets'); togglePrivacy()`);
-    assert(await ev(`document.getElementById('asset-table').textContent.includes('****')`), '金額沒有遮蔽');
+    assert(await ev(`document.getElementById('asset-table').textContent.includes('•••')`), '金額沒有遮蔽');
     await ev(`togglePrivacy(); toggleTheme(); toggleTheme()`);
   });
   await check('備份內容不含金鑰、含設定', async ()=>{

@@ -231,7 +231,7 @@ function setAlertGroups(keys, open){
 }
 const toggleAllAlertGroups = open => setAlertGroups(open ? groupAlerts(priceAlerts, []).map(g=>g.key) : [...alertOpen], open);
 function alertExtraHtml(a){
-  const p = a.done ? null : alertPlanOf(a), plan = p ? alertPlanText(a, privacyOn) : '', data = planDataHtml(a), left = planLeftText(a);
+  const p = a.done ? null : alertPlanOf(a), plan = p ? screenText(alertPlanText(a, privacyOn)) : '', data = planDataHtml(a), left = planLeftText(a);
   return (data ? `<div class="al-line muted">${data}</div>` : '') + (plan ? `<div class="al-line al-plan${p.short ? ' warn' : ''}">👉 ${esc(plan)}</div>` : '') + (left ? `<div class="al-line al-left">💰 ${esc(left)}</div>` : '') + (a.note ? `<div class="al-line al-note">📝 ${esc(a.note)}</div>` : '') +
     execsOf(a).map(x=>`<div class="al-line al-exec">✅ ${esc(execText(x))}${pendHtml(x)}</div>`).join('') + (alertForm && alertForm.id === a.id ? alertFormHtml(a) : '');
 }
@@ -376,7 +376,7 @@ function updatePlanFormUI(){
   $('alert-below-row').hidden = !(s && s.avgUsd > 0 && ['USD', 'TWD'].includes($('alert-cur').value));
   if(s && s.avgUsd > 0) $('alert-below-avg').textContent = $('alert-cur').value === 'USD' ? usdText(s.avgUsd) : `NT$ ${fmtMoney(s.avgTwd)}`;
   const plan = readNewPlan(), p = plan.act && coin ? alertPlan(Object.assign({coin}, plan), planCtx(coin)) : null;
-  $('alert-plan-preview').textContent = plan.err ? '⚠ ' + plan.err : p ? planText(p, coinSymbol(coin), fmtTime(Date.now()), privacyOn) : '';
+  $('alert-plan-preview').textContent = plan.err ? '⚠ ' + plan.err : p ? screenText(planText(p, coinSymbol(coin), fmtTime(Date.now()), privacyOn)) : '';
   $('alert-plan-preview').className = p && p.short ? 'warn' : 'muted';
 }
 function onAlertAct(){ if($('alert-act').value === 'buy' && $('alert-op').dataset.mode !== 'pct') $('alert-op').value = 'below'; updatePlanFormUI(); }

@@ -10,6 +10,7 @@ const $ = id => document.getElementById(id);
 // CoinGecko 被限流後的冷卻時間（apiFetch 用）；要在開頁就呼叫的 loadCoinList 之前宣告
 let cgBlockedUntil = 0;
 // accounts.js 是可選載入的（見 index.html），用之前先確認
+const lockReady = () => typeof LOCK !== 'undefined'; // lock.js 載入失敗時，沒啟用上鎖的人仍可使用
 const acctReady = () => typeof renderAccounts === 'function';
 function esc(s){
   return String(s).replace(/[&<>"']/g, ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
@@ -25,6 +26,9 @@ function saveJSON(key, v){
   const str = JSON.stringify(v);
   if(STORE.handles(key)) STORE.set(key, str); else localStorage.setItem(key, str);
 }
+// 直接存字串的敏感設定（代理網址、RPC 網址等）；上鎖保護啟用時由 STORE 加密
+const loadRaw = key => STORE.handles(key) ? STORE.get(key) : localStorage.getItem(key);
+function saveRaw(key, str){ if(!str) removeJSON(key); else if(STORE.handles(key)) STORE.set(key, str); else localStorage.setItem(key, str); }
 function removeJSON(key){ if(STORE.handles(key)) STORE.remove(key); else localStorage.removeItem(key); }
 function fmtTime(ts){
   return new Date(ts).toLocaleString('zh-TW', {hour12:false, month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'});
@@ -40,9 +44,12 @@ function fmtPct(v){ return (v > 0 ? '+' : '') + v.toFixed(2) + '%'; }
 function signCls(v){ return v > 0 ? 'up' : v < 0 ? 'down' : ''; }
 function fmtQty(v){ return Number(v).toLocaleString('en-US', {maximumFractionDigits:8}); }
 
-// 隱私模式：金額與數量顯示成 ****（價格、百分比照常顯示）
+// 隱私模式：金額與數量顯示成 •••（價格照常顯示；百分比可以選擇是否保留）
 let privacyOn = localStorage.getItem('privacy_mode') === '1';
-const MASK = '****';
+const MASK = '•••', PUSH_MASK = '****'; // 推播與 Worker 沿用 ****
+let keepPct = localStorage.getItem('privacy_pct') !== '0';
+const pctHidden = () => privacyOn && !keepPct;
+const screenText = s => s.split(PUSH_MASK).join(MASK), pushText = s => s.split(MASK).join(PUSH_MASK);
 function M(s){ return privacyOn ? MASK : s; }
 
 // 舊版的交易所代號快取（可能存到錯的代號），改成每次直接查幣種清單
@@ -1037,6 +1044,7 @@ let pieChart = null;
 // 主題切換時 chartEpoch + 1，讓所有圖表重建（顏色取自建立當下的 CSS 變數）
 let chartEpoch = 0;
 function drawChart(old, canvasId, cfg){
+  if(pctHidden()) maskChartPct(cfg);
   const cv = $(canvasId);
   if(old && old._epoch === chartEpoch && old.canvas === cv && old.config && old.config.type === cfg.type){
     const ar = old._ar;
@@ -1695,7 +1703,7 @@ function notifyAlert(a, cur, src = '網頁', ts){
   const tail = hide => [a.act && a.coin ? '👉 ' + alertPlanText(a, hide) : '', a.note ? '📝 ' + a.note : '', tax && tax.level ? '⚠ ' + execTaxText(tax, hide) : ''].filter(Boolean).map(x=>'\n' + x).join('');
   const side = SIDE[a.act] ? `${SIDE[a.act].join('')}｜` : '';
   const secret = alertSecret(a), full = head + tail(false), safe = (secret ? alertDesc(a, true) : head) + tail(true); // 會透露總資產或均價的提醒，隱藏金額時只說條件
-  const msg = privacyOn ? safe : full;
+  const msg = privacyOn ? screenText(safe) : full;
   if('Notification' in window && Notification.permission === 'granted'){
     try{ new Notification(side + alertTitle(a), {body: msg}); }catch(e){}
   }
@@ -2498,7 +2506,8 @@ function onSnapClick(e){
   const id = b.closest('[data-snap]').dataset.snap, list = loadJSON('pf_snapshots', []) || [], x = list.find(s=>s.id === id);
   if(!x) return;
   const act = b.dataset.snapAct;
-  if(act === 'dl') downloadBlob(`crypto_snapshot_${localDateStr(new Date(x.ts))}.json`, new Blob([JSON.stringify(x.data, null, 2)], {type: 'application/json'}));
+  if(act === 'dl' && lockReady() && STORE.locked()) openEncExport(x.data, `crypto_snapshot_${localDateStr(new Date(x.ts))}`);
+  else if(act === 'dl') downloadBlob(`crypto_snapshot_${localDateStr(new Date(x.ts))}.json`, new Blob([JSON.stringify(x.data, null, 2)], {type: 'application/json'}));
   else if(act === 'del'){ if(confirm(`確定刪除 ${fmtTime(x.ts)}（${x.reason}）的還原點？`)){ saveJSON('pf_snapshots', list.filter(s=>s !== x)); renderSnapshots(); renderSyncOverview(); } }
   else if(act === 'restore' && confirm(`還原到 ${fmtTime(x.ts)}（${x.reason}）的資料？\n目前的投資組合、交易、提醒和排程會被取代（歷史走勢不變）；還原前會先自動保存一份目前的資料。`)){
     applyBackupData(x.data, {snapReason: '還原前'});
@@ -2564,7 +2573,11 @@ function applyBackupData(data, {mergeHistory = false, snapReason = '套用備份
   fetchPrices();
   return true;
 }
-function exportData(){ downloadBackup('crypto_assets_backup_' + localDateStr() + '.json'); noteBackup('手動匯出'); }
+// 上鎖啟用時預設匯出加密檔，未加密的要另外確認
+function exportData(){
+  if(lockReady() && STORE.locked()){ openEncExport(); return; }
+  downloadBackup('crypto_assets_backup_' + localDateStr() + '.json'); noteBackup('手動匯出');
+}
 
 // 自動備份：dest = snap（本機還原點，預設）／file（下載檔案），freq = daily／weekly／off
 // 舊版只有「每日自動下載」開關（auto_backup_enabled）：原本關閉的維持關閉，其餘改成每日存本機還原點
@@ -2575,6 +2588,7 @@ function renderBackupCfg(){
   $('backup-freq').value = backupCfg.freq;
   $('backup-dest').value = backupCfg.dest;
   $('backup-dest').disabled = backupCfg.freq === 'off';
+  if(backupCfg.freq !== 'off' && backupCfg.dest === 'file' && lockReady() && STORE.locked()){ $('backup-tip').textContent = '※ 上鎖保護啟用中：不會自動下載未加密的檔案，暫時改存本機還原點（已加密）。請記得偶爾按「加密匯出」。'; return; }
   const often = backupCfg.freq === 'weekly' ? '每週' : '每天';
   $('backup-tip').textContent = backupCfg.freq === 'off' ? '※ 自動備份已關閉，請記得定期按「匯出」。'
     : backupCfg.dest === 'snap' ? `※ ${often}第一次開頁時存一份本機還原點（資料有變動才存，保留最近 ${SNAP_AUTO_MAX} 份），不會下載檔案。清除瀏覽器資料時會一起消失，仍建議偶爾按「匯出」或使用雲端同步。`
@@ -2591,7 +2605,7 @@ function setBackupCfg(patch){
 function autoBackupIfNeeded(){
   const today = localDateStr();
   if(!allCoinIds().length || !autoBackupDue(backupCfg.freq, localStorage.getItem('last_auto_backup_date'), today)) return;
-  if(backupCfg.dest === 'file'){ downloadBackup('crypto_assets_' + today + '.json'); noteBackup('自動下載'); }
+  if(backupCfg.dest === 'file' && !(lockReady() && STORE.locked())){ downloadBackup('crypto_assets_' + today + '.json'); noteBackup('自動下載'); }
   else takeSnapshot(backupCfg.freq === 'weekly' ? '每週自動備份' : '每日自動備份', false, true);
   localStorage.setItem('last_auto_backup_date', today);
 }
@@ -2602,14 +2616,17 @@ function importData(e){
   reader.onload = function(evt){
     let data;
     try{ data = JSON.parse(evt.target.result); }catch(err){ alert("匯入格式錯誤"); return; }
+    if(lockReady() && LOCK.isEncBackup(data)) openEncImport(data, importBackup); else importBackup(data);
+  };
+  reader.readAsText(file);
+  e.target.value = '';
+}
+function importBackup(data){
     const ok = data && ((Array.isArray(data.portfolios) && data.portfolios.length) || (data.cryptos && data.holding));
     if(!ok){ alert("匯入格式錯誤"); return; }
     if(!confirm('匯入會覆蓋目前所有的投資組合資料，確定要匯入嗎？')) return;
     applyBackupData(data, {snapReason: '匯入備份前'});
     markLocalChange();
-  };
-  reader.readAsText(file);
-  e.target.value = '';
 }
 
 /* ================= 雲端同步（GitHub Gist） ================= */
@@ -2839,15 +2856,26 @@ function manualRefresh(){ fetchPrices(); resetCountdown(); }
 // 切換型按鈕：外觀與 aria-pressed 一起更新
 function setPressed(b, on){ b.classList.toggle('active', on); b.setAttribute('aria-pressed', on ? 'true' : 'false'); }
 function applyPrivacyUI(){
-  $('privacy-toggle').textContent = privacyOn ? '👁 顯示金額' : '🙈 隱藏金額';
+  $('privacy-toggle').textContent = privacyOn ? '🙈 顯示金額' : '👁 隱藏金額';
   setPressed($('privacy-toggle'), privacyOn);
   $('report-mask').checked = privacyOn; // 報表預設跟著隱私模式
   renderPushMaskNote();
   document.body.classList.toggle('privacy', privacyOn); // 金額輸入框（.money）用樣式遮起來
+  document.body.classList.toggle('privacy-pct', pctHidden());
+  $('privacy-pct').checked = keepPct;
+  watchPct();
+}
+function setKeepPct(on){
+  keepPct = !!on;
+  localStorage.setItem('privacy_pct', keepPct ? '1' : '0');
+  if(privacyOn) refreshPrivacy(); else applyPrivacyUI();
 }
 function togglePrivacy(){
   privacyOn = !privacyOn;
   localStorage.setItem('privacy_mode', privacyOn ? '1' : '0');
+  refreshPrivacy();
+}
+function refreshPrivacy(){
   applyPrivacyUI();
   hideToast(); // 提示裡可能有數量
   renderAll(lastPrices);
@@ -2987,6 +3015,7 @@ function onTabKey(e){
   btns[j].focus();
 }
 function initApp(){
+  markStaticPct(); // 要在畫出任何資料之前
   $('cost-method').value = costMethod;
   $('reward-basis').value = rewardBasis;
   setTab(mainTab);
@@ -3013,6 +3042,8 @@ function initApp(){
   $('snap-list').addEventListener('click', onSnapClick);
   renderWorkerForm();
   initOverview();
+  if(lockReady()) initLock(); else { $('lock-btn').hidden = true; $('lock-panel').hidden = true; }
+  $('privacy-pct').addEventListener('change', e=>setKeepPct(e.target.checked));
   initInsight();
   initPlan();
   initAnalysis();

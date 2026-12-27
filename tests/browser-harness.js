@@ -94,11 +94,12 @@ async function connect(browserPath, profile){
   return {proc, ws, send, on: f=>listeners.push(f)};
 }
 
-async function runSuite(body){
+// host：WebAuthn 不接受 IP 位址，上鎖測試要用 localhost
+async function runSuite(body, host = '127.0.0.1'){
   const browserPath = findBrowser();
   if(!browserPath){ console.error('找不到 Edge 或 Chrome，請用環境變數 BROWSER 指定瀏覽器路徑。'); process.exit(2); }
   const srv = await startServer();
-  const ORIGIN = `http://127.0.0.1:${srv.address().port}`;
+  const ORIGIN = `http://${host}:${srv.address().port}`;
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'crypto-pie-bt-'));
   const cdp = await connect(browserPath, profile);
   const {send} = cdp;
@@ -173,4 +174,4 @@ async function runSuite(body){
     process.exit(fail ? 1 : 0);
   }
 }
-module.exports = {runSuite: body=>runSuite(body).catch(e=>{ console.error(e); process.exit(1); })};
+module.exports = {runSuite: (body, host)=>runSuite(body, host).catch(e=>{ console.error(e); process.exit(1); })};

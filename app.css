@@ -14,6 +14,28 @@
 }
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display:none !important; }
+/* 上鎖保護：上鎖或切到背景時，除了鎖定畫面以外全部不顯示 */
+html.locked, html.locked body { overflow:hidden; }
+html.locked body > *:not(#lock-screen):not(.page-dialog.on-lock) { visibility:hidden !important; }
+#lock-screen { position:fixed; inset:0; z-index:1000; display:flex; align-items:center; justify-content:center; padding:20px; background: var(--bg); overflow:auto; }
+.lock-card { width:100%; max-width:340px; background: var(--card); border:1px solid var(--line); border-radius:16px; padding:24px; text-align:center; box-shadow:0 2px 20px var(--shadow); }
+.lock-card h3 { margin:4px 0 14px; } .lock-icon { font-size:34px; }
+.lock-card .dlg-actions { justify-content:center; }
+#lock-form { display:flex; flex-direction:column; gap:10px; }
+#lock-form p { margin:0; font-size:14px; }
+#lock-form input { font-size:16px; padding:10px 12px; text-align:center; min-width:0; }
+#lock-form .btn { font-size:16px; padding:10px 14px; min-height:44px; white-space:normal; }
+#lock-msg { min-height:1.5em; margin:12px 0 0; font-size:14px; }
+.lock-link { border:none; background:none; color: var(--accent); font-size:14px; padding:8px; cursor:pointer; text-decoration:underline; }
+.page-dialog { width:calc(100vw - 24px); max-width:460px; max-height:calc(100vh - 24px); overflow:auto; background: var(--card); color: var(--text); border:1px solid var(--line); border-radius:14px; padding:18px 20px; font-size:14px; line-height:1.6; }
+.page-dialog::backdrop { background:rgba(0,0,0,.5); }
+.page-dialog h3 { margin:0 0 8px; font-size:17px; } .page-dialog p { margin:0 0 10px; }
+.page-dialog label { display:block; margin-bottom:8px; }
+.page-dialog input:not([type="checkbox"]) { display:block; width:100%; font-size:16px; padding:8px 10px; margin-top:3px; }
+.page-dialog .secret-wrap { display:flex; } .page-dialog .secret-wrap input { flex:1; }
+.page-dialog .pass-hint { min-height:1.6em; font-size:13px; } .dlg-err:empty { display:none; }
+.dlg-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
+.dlg-actions .btn { min-height:38px; }
 body { font-family: 'Segoe UI', Arial, '微軟正黑體', sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 0; }
 a { color: var(--accent); }
 .container { max-width: 1120px; background: var(--card); margin: 32px auto; padding: 28px 32px; border-radius: 18px; box-shadow: 0 2px 20px var(--shadow); }
@@ -100,7 +122,7 @@ td input.narrow { width:52px; }
 .log-list li { padding:3px 0; border-top:1px solid var(--soft-line); overflow-wrap:anywhere; }
 .st-icon { display:inline-block; width:16px; text-align:center; font-weight:700; }
 /* 隱藏金額時，金額輸入框也遮起來（正在輸入時看得到） */
-body.privacy input.money:not(:focus) { -webkit-text-security:disc; }
+body.privacy input.money:not(:focus), body.privacy-pct input[data-field="target"]:not(:focus) { -webkit-text-security:disc; }
 .meter { height:6px; border-radius:3px; background: var(--line); overflow:hidden; margin:2px 0 6px; }
 .meter span { display:block; height:100%; background: var(--accent); }
 .health-list { list-style:none; margin:0; padding:0; }

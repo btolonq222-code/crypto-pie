@@ -379,7 +379,7 @@ async function sendPush(text, c = pushCfg, verify = false){
   return res;
 }
 // Worker 啟用時由它推播；force：Worker 不支援的提醒（舊版 Worker）仍由網頁推播
-function pushRemote(text, force = false){ if(pushCfg.alerts !== false && pushReady() && (force || !workerPushing())) sendPush('🔔 ' + text); }
+function pushRemote(text, force = false){ if(pushCfg.alerts !== false && pushReady() && (force || !workerPushing())) sendPush('🔔 ' + pushText(text)); }
 async function testPush(){
   const c = readPushForm(), err = pushCfgError(c);
   if(err){ $('push-status').textContent = '⚠ ' + err; return; }
@@ -404,7 +404,7 @@ function pushDailySummary(){
   lines.push('前幾大：' + top.map(x=>`${coinSymbol(x.id)} ${(t.twd > 0 ? x.v / t.twd * 100 : 0).toFixed(1)}%`).join('、'));
   localStorage.setItem('push_daily_last', today);
   logEvent('push', '已送出每日資產摘要');
-  sendPush(lines.join('\n'));
+  sendPush(pushText(lines.join('\n')));
 }
 
 /* ================= 背景提醒（Cloudflare Worker） ================= */
@@ -418,7 +418,7 @@ const workerPushing = () => workerOn() && workerCfg.ok; // Worker 負責推播
 // 舊版 Worker 不會隱藏金額：要隱藏時，會帶出金額的部分（總資產、均價提醒與每日摘要）改由網頁推播
 const workerOldMask = () => pushMasked() && !(workerCfg.v >= 3);
 const alertSecret = a => a.kind === 'total' || a.tpl === 'cost';
-function saveWorkerState(){ saveJSON('worker_cfg', workerCfg); }
+function saveWorkerState(){ saveJSON('worker_cfg', workerCfg); if(initialized && lockReady()) renderLockPanel(); }
 async function workerCall(path, body){
   const r = await fetch(workerCfg.url.replace(/\/+$/, '') + path, {method: body === undefined ? 'GET' : 'POST',
     headers: Object.assign({Authorization: 'Bearer ' + workerCfg.secret}, body === undefined ? {} : {'Content-Type': 'application/json'}),
@@ -444,9 +444,9 @@ function buildWorkerConfig(){
   const ids = new Set([...Object.keys(holdings), ...priceAlerts.map(a=>a.coin).filter(Boolean), ...pfs.flatMap(p=>Object.keys(p.hold)), ...dcaPlans.map(x=>x.coin)]);
   return {
     mask: hide,
-    alerts: priceAlerts.filter(a=>!a.done && !a.off && (v4 || !isPlanKind(a.kind)) && !(workerOldMask() && alertSecret(a))).map(a=>({id: a.id, kind: a.kind, coin: a.coin || null, pf: a.pf || null, op: a.op, cur: a.cur, value: a.value, armedAt: a.armedAt || 0, desc: workerDesc(a, hide, v4, v5), hide: hide && alertSecret(a),
+    alerts: priceAlerts.filter(a=>!a.done && !a.off && (v4 || !isPlanKind(a.kind)) && !(workerOldMask() && alertSecret(a))).map(a=>({id: a.id, kind: a.kind, coin: a.coin || null, pf: a.pf || null, op: a.op, cur: a.cur, value: a.value, armedAt: a.armedAt || 0, desc: pushText(workerDesc(a, hide, v4, v5)), hide: hide && alertSecret(a),
       ...(v4 ? {note: a.note || '', act: isCashBuy(a) && !v5 ? '' : a.act || '', pct: a.pct || 0, amt: a.amt || 0, ...(v5 && isCashBuy(a) ? {unit: a.unit || '', cpct: a.cpct || 0} : {}), days: a.days || 0, cm: isInd(a.kind) ? CM_ASSETS[a.coin] || '' : ''} : {})})),
-    ...(v4 ? {eff: pick(c=>c.hold), floors: pick(c=>c.floor), sold: pick(c=>c.sold), tax: tax.level ? {year: tax.year, text: execTaxText(tax, hide)} : null} : {}),
+    ...(v4 ? {eff: pick(c=>c.hold), floors: pick(c=>c.floor), sold: pick(c=>c.sold), tax: tax.level ? {year: tax.year, text: pushText(execTaxText(tax, hide))} : null} : {}),
     ...(v5 && planCoins.length ? {cash: stableCash()} : {}),
     pfs, holdings, symbols: Object.fromEntries([...ids].map(id=>[id, coinSymbol(id)])),
     cost: {total: Math.round(t.cost), complete: t.costComplete}, stables: Object.keys(holdings).filter(id=>catOf(id) === 'stable'),
@@ -454,7 +454,7 @@ function buildWorkerConfig(){
       const pf = portfolios.find(p=>p.id === x.pfId);
       return {id: x.id, coin: x.coin, amount: x.amount, day: x.day, start: x.start, lastDone: x.lastDone, active: x.active && (dcaSimple(x) || v3),
               ...(dcaSimple(x) ? {} : {freq: x.freq, days: x.days, wd: x.wd, every: x.every}),
-              desc: `${portfolios.length > 1 ? `「${pf.name}」` : ''}${dcaDesc(x, hide)}`};
+              desc: `${portfolios.length > 1 ? `「${pf.name}」` : ''}${pushText(dcaDesc(x, hide))}`};
     }),
     push: {tgToken: pushCfg.tgToken, tgChat: pushCfg.tgChat, dcHook: pushCfg.dcHook},
     alertsPush: pushCfg.alerts !== false, daily: {on: !!pushCfg.daily && !workerOldMask(), hour: Number(pushCfg.hour) || 0},
@@ -560,7 +560,7 @@ async function testWorker(){
 function useWorkerAsProxy(){
   if(!workerCfg.url){ renderWorkerStatus('請先填寫 Worker 網址。'); return; }
   const v = workerCfg.url.replace(/\/+$/, '') + '/?url={url}';
-  localStorage.setItem('exch_proxy', v);
+  saveRaw('exch_proxy', v);
   if(acctReady()){ exchProxy = v; renderAccounts(); }
   renderWorkerStatus('已把 Worker 設為交易所 API 的代理伺服器：' + v);
 }
