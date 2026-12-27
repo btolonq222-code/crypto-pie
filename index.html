@@ -21,7 +21,7 @@
   </script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3"></script>
   <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-datalabels@2.2.0"></script>
-  <link rel="stylesheet" href="app.css?v=12">
+  <link rel="stylesheet" href="app.css?v=13">
 </head>
 <body>
   <div class="container">
@@ -475,6 +475,8 @@
         </div>
         <div id="alert-plan-preview" class="muted" style="font-size:13px;" role="status" aria-live="polite"></div>
         <div class="muted" style="font-size:13px;">每次刷新價格時檢查；觸發後會跳出通知並暫停該提醒，需要時可重新啟用（「24h 漲跌 %」提醒觸發 24 小時後會自動重新啟用）。頁面要保持開啟才會檢查。「配置偏離目標」需要先在表格填好目標 %（合計 100%），任一幣種的占比和目標差超過設定的百分點就提醒。MVRV（市值 ÷ 已實現市值）與 NUPL（1 − 1/MVRV）來自 <a href="https://coinmetrics.io/" target="_blank" rel="noopener">Coin Metrics</a> 社群資料（CC BY-NC 4.0），每天更新一次。</div>
+        <div id="alert-add-status" style="font-size:14px;margin:4px 0;" role="status" aria-live="polite"></div>
+        <div id="alert-group-tools" class="al-g-tools" hidden><button class="btn soft" onclick="toggleAllAlertGroups(true)">全部展開</button><button class="btn soft" onclick="toggleAllAlertGroups(false)">全部折疊</button></div>
         <div id="alert-list"></div>
       </div>
     </div>
@@ -679,7 +681,7 @@
     })();
     // 讀完 IndexedDB 再依序載入 calc.js（計算核心）與 app.js（主程式）；
     // 資料已經搬進 IndexedDB 卻打不開時，停下來提示，不要用空資料啟動
-    const APP_VER = '12'; // 改了任何 .js / app.css 時一起調高，避免瀏覽器快取到舊檔
+    const APP_VER = '13'; // 改了任何 .js / app.css 時一起調高，避免瀏覽器快取到舊檔
     // 依序載入：calc.js（計算核心）→ app.js（主程式）→ 各功能檔；全部載入後才啟動 initApp
     const APP_FILES = ['calc.js', 'app.js', 'import.js', 'tx-tools.js', 'analysis.js', 'overview.js', 'insight.js', 'kline.js', 'plan.js'];
     // 可選：載入失敗（網路或防毒軟體誤判攔截）時照常啟動，只有帳戶同步不能用

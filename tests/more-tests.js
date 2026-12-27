@@ -862,6 +862,25 @@ module.exports = ({test, section, run, eq, near, ok, setPortfolio})=>{
   const seed = extra => { setPortfolio({id: 'p1', name: 'A', cryptos: ['bitcoin'], holding: {bitcoin: 1}, cost: {bitcoin: 1000000}, target: {}, txs: []});
     run(`activePf = 'p1'; privacyOn = false; lastPrices = {bitcoin: {usd: 100000, twd: 3000000, chg24: 0, ts: Date.now()}}; floors = {}; execLog = []; indCache = {}; priceAlerts = []; triggerLog = []; localStorage.removeItem('exec_tax_warned'); ${extra || ''}`); };
   const done = ()=>run(`floors = {}; execLog = []; indCache = {}; priceAlerts = []; triggerLog = []; lastPrices = {}; localStorage.removeItem('exec_tax_warned'); for(const k of Object.keys(trailMem)) delete trailMem[k]; ['coin_floors', 'exec_log', 'ind_cache', 'price_alerts'].forEach(k=>localStorage.removeItem(k))`);
+  test('提醒分組：幣種順序、全域最後、段落排序、下一階；不改動提醒資料', ()=>{
+    const c = (id, act, op, value, o = {}) => ({id, kind: 'coin', coin: 'bitcoin', act, op, cur: 'USD', value, active: true, ...o});
+    const l = [{id: 'g', kind: 'drift', coin: null, active: true}, {id: 'e', kind: 'coin', coin: 'ethereum', op: 'above', cur: 'USD', value: 1, active: true}, c('b1', 'buy', 'below', 70000), c('s2', 'sell', 'above', 126000), {id: 't', kind: 'trail', coin: 'bitcoin', act: 'sell', op: 'above', value: 15, active: true},
+      c('s1', 'sell', 'above', 3150000, {cur: 'TWD'}), c('b2', 'buy', 'below', 80000), c('n2', undefined, 'below', 60000), c('n1', undefined, 'above', 90000), c('h', 'sell', 'above', 100500, {active: false, triggeredAt: 5}), c('d', 'sell', 'above', 99000, {active: false, done: 6})];
+    const s = JSON.stringify(l), J = `JSON.parse(${JSON.stringify(s)})`;
+    eq(run(`groupAlerts(${J}, ['tether', 'ethereum']).map(g=>[g.key, g.items.length])`), [['ethereum', 1], ['bitcoin', 9], ['__global', 1]]);
+    eq(run(`sortAlerts(${J}.filter(a=>a.coin === 'bitcoin'), 30).map(a=>a.id)`), ['d', 'h', 's1', 's2', 't', 'b2', 'b1', 'n1', 'n2'], 'TWD 3,150,000 = US$ 105,000');
+    const n = run(`(()=>{ const x = ${J}, r = nextTier(x.filter(a=>a.coin === 'bitcoin' && a.id !== 'n1'), 100000, 30); return [r.a.id, +r.dist.toFixed(6), JSON.stringify(x)]; })()`);
+    eq(n, ['s1', 5, s], '已觸發、已執行的不算'); eq(run(`[nextTier([], 1, 30), nextTier(${J}, 0, 30)]`), [null, null]);
+    eq(run(`[{done: 1, triggeredAt: 1}, {active: true}, {triggeredAt: 1}, {}, {kind: 'chg', triggeredAt: 1}].map(a=>[alertState(a), alertPending(a)])`), [['done', false], ['on', false], ['hit', true], ['off', false], ['hit', false]]);
+  });
+  test('分組標題：可賣、穩定幣、已達底倉、隱藏金額', ()=>{
+    seed(`portfolios[0].cryptos = ['bitcoin', 'tether']; portfolios[0].holding.tether = 5000; floors = {bitcoin: makeFloor('qty', 0.4)};
+      priceAlerts = [{id: 's', kind: 'coin', coin: 'bitcoin', act: 'sell', pct: 15, op: 'above', cur: 'USD', value: 110000, active: true}, {id: 'b', kind: 'coin', coin: 'bitcoin', act: 'buy', amt: 2500, unit: 'USDT', op: 'below', cur: 'USD', value: 50000, active: true}]`);
+    const t = () => run(`[groupNextText('bitcoin', priceAlerts), groupLeftText('bitcoin', priceAlerts)]`);
+    eq(t(), ['下一階 ≥ US$ 110,000（距現價 +10.00%）　🔴\u00a0賣出 可賣部位的 15%', '還剩可賣 0.6 BTC｜可用穩定幣 5,000']);
+    run(`priceAlerts[0].active = false; floors.bitcoin.qty = 1`); eq(t(), ['下一階 ≤ US$ 50,000（距現價 -50.00%）　🟢\u00a0買回 2,500 USDT', '還剩可賣 0 BTC（已達底倉）｜可用穩定幣 5,000']);
+    run(`privacyOn = true; priceAlerts[1].tpl = 'cost'`); ok(!/50,?000|2,500|5,000|50\.00/.test(t().join()), t().join()); run(`privacyOn = false`); done();
+  });
   test('底倉 40%、賣 15% = 0.09；比例換成固定數量；已達底倉不給負數', ()=>{
     seed(`floors = {bitcoin: makeFloor('pct', 40, 1, 5)}`);
     eq(run(`[floors.bitcoin.qty, alertPlanOf({coin: 'bitcoin', act: 'sell', pct: 15}).qty, alertPlanOf({coin: 'bitcoin', act: 'sell', pct: 15}).avail]`), [0.4, 0.09, 0.6]);

@@ -1553,18 +1553,24 @@ function renderAlerts(force = false){
   renderSyncOverview();
   renderPlanBoxes();
   if(alertForm && !priceAlerts.some(a=>a.id === alertForm.id)) alertForm = null;
-  if(alertForm && !force) return;
-  if(!priceAlerts.length){ setHtml(el, ''); return; }
-  setHtml(el, '<div style="margin-top:8px;"></div>' + priceAlerts.map(a=>`
-    <div class="alert-item${a.done ? ' al-done' : ''}" data-id="${esc(a.id)}">
-      <div class="al-main">${sideChip(a.act)}${esc(alertDesc(a, privacyOn))}<br>
+  const groups = groupAlerts(priceAlerts, allCoinIds());
+  $('alert-group-tools').hidden = !groups.length;
+  if(alertForm && !force){ refreshGroupHeads(groups); return; }
+  const f = document.activeElement, key = f && el.contains(f) ? f.dataset.group : null;
+  setHtml(el, groups.map(alertGroupHtml).join(''));
+  if(key && !el.contains(f)){ const b = groupHead(key); if(b) b.focus({preventScroll: true}); } // 刷新後焦點留在原本的標題
+}
+function alertItemHtml(a){
+  return `
+    <div class="alert-item al-st-${alertState(a)}${a.done ? ' al-done' : ''}" data-id="${esc(a.id)}">
+      <div class="al-main">${stateChip(a)}${sideChip(a.act)}${esc(alertDesc(a, privacyOn))}<br>
         <span class="${a.active || a.done ? 'muted' : 'warn'}" style="font-size:13px;">${a.done ? '已執行，不再提醒' : !a.active && !a.triggeredAt ? '已暫停' : a.active ? `監控中${alertSeen[a.id] ? `｜上次檢查 ${fmtTime(alertSeen[a.id].at)}，當時 ${alertCurText(a, alertSeen[a.id].cur)}` : ''}` :
           `已於 ${fmtTime(a.triggeredAt)} 觸發${isPlanKind(a.kind) && typeof a.hitValue === 'number' ? `（${esc(planKindDetail(a, a.hitValue))}）` : a.kind === 'chg' && a.hitValue !== undefined ? `（當時 ${fmtPct(a.hitValue)}，觸發 24 小時後自動重新啟用）` : a.kind === 'drift' && a.hitValue ? `（當時 ${esc(coinSymbol(a.hitCoin || ''))} 偏離 ${a.hitValue.toFixed(2)}%）` : (a.kind === 'pnl' || a.kind === 'share' || a.kind === 'stable') && typeof a.hitValue === 'number' ? `（當時 ${a.kind === 'pnl' ? fmtPct(a.hitValue) : a.hitValue.toFixed(2) + '%'}）` : a.hitValue ? `（當時 ${privacyOn && a.kind === 'total' ? MASK : fmtMoney(a.hitValue, 8)}）` : ''}`}</span>${alertExtraHtml(a)}</div>
       <div class="actions">
         ${alertButtonsHtml(a)}${a.active || a.done ? '' : '<button class="btn soft" data-act="reset">重新啟用</button>'}
         <button class="btn danger" data-act="del">刪除</button>
       </div>
-    </div>`).join(''));
+    </div>`;
 }
 function addPriceAlert(){
   const target = $('alert-target').value, value = parseFloat($('alert-value').value), cur = $('alert-cur').value, coin = target.startsWith('__') ? null : target;
@@ -1603,6 +1609,7 @@ function addPriceAlert(){
   $('alert-value').value = '';
   clearNewPlan();
   renderAlerts();
+  $('alert-add-status').textContent = `已新增：${alertDesc(a, true)}（在下方「${alertGroupName(a.coin || ALERT_GLOBAL)}」這一組）`;
   if(isPlanKind(a.kind)) ensurePlanData();
   if(after) alert(after);
   if('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
@@ -2964,7 +2971,7 @@ function setTab(t, scroll = false){
 function renderTabBadges(){
   const b = document.querySelector('#main-tabs [data-tab="alerts"]');
   if(!b) return;
-  const hit = priceAlerts.some(a=>!a.active && !a.done && a.triggeredAt && a.kind !== 'chg');
+  const hit = priceAlerts.some(alertPending);
   b.innerHTML = '提醒' + (hit ? '<span class="tab-badge" title="有已觸發的提醒" aria-hidden="true"></span><span class="sr-only">（有已觸發的提醒）</span>' : '');
 }
 // 分頁的鍵盤操作：左右方向鍵、Home、End
@@ -3144,6 +3151,8 @@ function initApp(){
   $('hist-range').addEventListener('click', e=>{ const b = e.target.closest('[data-range]'); if(b) setHistView({range: Number(b.dataset.range)}); });
   $('hist-cur').addEventListener('click', e=>{ const b = e.target.closest('[data-cur]'); if(b) setHistView({cur: b.dataset.cur}); });
   $('alert-list').addEventListener('click', e=>{
+    const g = e.target.closest('[data-group]');
+    if(g){ setAlertGroups([g.dataset.group], g.getAttribute('aria-expanded') !== 'true'); return; }
     const b = e.target.closest('[data-act]');
     if(!b) return;
     const id = b.closest('.alert-item').dataset.id;

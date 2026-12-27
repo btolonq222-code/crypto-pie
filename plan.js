@@ -169,6 +169,67 @@ function planLeftText(a){
   if(cash === null) return '目前可用穩定幣 0（持倉中沒有 USDT／USDC）';
   return `目前可用穩定幣 ${M(fmtMoney(cash))}（USDT ${M(fmtMoney(cashPart('tether')))}＋USDC ${M(fmtMoney(cashPart('usd-coin')))}${CASH_IDS.some(id=>pendingStable(execLog, id)) ? '，已計入執行紀錄' : ''}）`;
 }
+/* ---------- 按幣種折疊：只是顯示方式，展開狀態存在這台裝置（alert_groups_open），不進備份也不觸發同步 ---------- */
+let alertOpen = new Set([].concat(loadJSON('alert_groups_open', null) || []));
+const STATE_LABEL = {on: '監控中', hit: '已觸發', done: '已執行', off: '已暫停'};
+const stateChip = a => `<span class="state-chip ${alertState(a)}">${STATE_LABEL[alertState(a)]}</span> `;
+const alertGroupName = key => key === ALERT_GLOBAL ? '全域提醒' : coinSymbol(key);
+const groupHead = key => [...document.querySelectorAll('#alert-list [data-group]')].find(b=>b.dataset.group === key);
+// 標題上的動作：賣出 15%、買回 25,000 USDT…
+function tierAct(a){
+  if(!SIDE[a.act]) return '只提醒';
+  const how = a.act === 'sell' ? (a.pct ? `可賣部位的 ${a.pct}%` : '') : a.pct ? `已賣出部位的 ${a.pct}%` : a.cpct ? `可用穩定幣的 ${a.cpct}%` : a.amt ? (a.unit ? `${M(fmtMoney(a.amt))} ${a.unit}` : `NT$ ${M(fmtMoney(a.amt))}`) : '';
+  return `${SIDE[a.act].join('\u00a0')}${how ? ' ' + how : ''}`;
+}
+function groupNextText(key, items){
+  const on = items.filter(a=>alertState(a) === 'on').length;
+  if(key === ALERT_GLOBAL) return on ? `${on} 條監控中` : '沒有監控中的提醒';
+  const px = priceOf(lastPrices, key).usd, n = nextTier(items, px, twdPerUsd(key));
+  if(!n) return !on ? '沒有監控中的提醒' : items.some(a=>alertState(a) === 'on' && a.kind === 'coin') ? '下一階：等待價格' : `沒有監控中的價格提醒（其他類型 ${on} 條監控中）`;
+  const a = n.a, hide = privacyOn && a.tpl === 'cost'; // 由均價算出的門檻，隱藏金額時不顯示
+  return `下一階 ${a.op === 'above' ? '≥' : '≤'} ${a.cur === 'USD' ? 'US$' : 'NT$'} ${hide ? MASK : fmtMoney(a.value, a.value < 1 ? 8 : 2)}${hide ? '' : `（距現價 ${fmtPct(n.dist)}）`}　${tierAct(a)}`;
+}
+function groupLeftText(key, items){
+  if(key === ALERT_GLOBAL) return '';
+  const out = [];
+  if(items.some(a=>a.act === 'sell')){
+    const c = planCtx(key), left = Math.max(0, +(c.hold - c.floor).toPrecision(12));
+    out.push(`還剩可賣 ${M(fmtQty(left))} ${coinSymbol(key)}${left > 0 ? '' : c.floor > 0 ? '（已達底倉）' : '（沒有持倉）'}`);
+  }
+  if(items.some(a=>a.act === 'buy')) out.push(`可用穩定幣 ${M(fmtMoney(stableCash() || 0))}`);
+  return out.join('｜');
+}
+function groupHeadHtml({key, items}){
+  const hit = items.filter(alertPending).length, left = groupLeftText(key, items);
+  return `<span class="al-g-top"><span class="al-g-arrow" aria-hidden="true">▶</span><b>${esc(alertGroupName(key))}</b><span class="muted">${items.length} 條</span>${hit ? `<span class="state-chip hit">🔔 ${hit} 條已觸發待處理</span>` : ''}</span>` +
+    `<span class="al-g-info">${esc(groupNextText(key, items))}</span>${left ? `<span class="al-g-info">💰 ${esc(left)}</span>` : ''}`;
+}
+function alertGroupHtml(g, i){
+  const open = alertOpen.has(g.key), list = g.key === ALERT_GLOBAL ? g.items : sortAlerts(g.items, twdPerUsd(g.key)), secs = new Set(list.map(alertSection));
+  let last = null;
+  const body = list.map(a=>{
+    const s = alertSection(a), t = secs.size > 1 && s !== last ? `<div class="al-sec">${['賣出（價格由低到高）', '買回（價格由高到低）', '其他提醒'][s]}</div>` : '';
+    last = s;
+    return t + alertItemHtml(a);
+  }).join('');
+  return `<div class="al-group${g.items.some(alertPending) ? ' has-hit' : ''}"><button type="button" class="al-g-head" data-group="${esc(g.key)}" aria-expanded="${open}" aria-controls="al-g-${i}">${groupHeadHtml(g)}</button><div class="al-g-body" id="al-g-${i}"${open ? '' : ' hidden'}>${body}</div></div>`;
+}
+// 編輯表單開著時清單不重畫，但標題（下一階、已觸發）照樣更新
+function refreshGroupHeads(groups){
+  $('alert-list')._html = null;
+  for(const g of groups){ const b = groupHead(g.key); if(b){ setHtml(b, groupHeadHtml(g)); b.parentElement.classList.toggle('has-hit', g.items.some(alertPending)); } }
+}
+// 直接切換畫面、不重畫，正在輸入的表單才不會被清掉
+function setAlertGroups(keys, open){
+  for(const k of keys){
+    if(open) alertOpen.add(k); else alertOpen.delete(k);
+    const b = groupHead(k);
+    if(b){ b.setAttribute('aria-expanded', String(open)); b.nextElementSibling.hidden = !open; }
+  }
+  $('alert-list')._html = null; // 畫面已經和上次產生的 HTML 不同，下次一定重畫
+  saveJSON('alert_groups_open', [...alertOpen]);
+}
+const toggleAllAlertGroups = open => setAlertGroups(open ? groupAlerts(priceAlerts, []).map(g=>g.key) : [...alertOpen], open);
 function alertExtraHtml(a){
   const p = a.done ? null : alertPlanOf(a), plan = p ? alertPlanText(a, privacyOn) : '', data = planDataHtml(a), left = planLeftText(a);
   return (data ? `<div class="al-line muted">${data}</div>` : '') + (plan ? `<div class="al-line al-plan${p.short ? ' warn' : ''}">👉 ${esc(plan)}</div>` : '') + (left ? `<div class="al-line al-left">💰 ${esc(left)}</div>` : '') + (a.note ? `<div class="al-line al-note">📝 ${esc(a.note)}</div>` : '') +

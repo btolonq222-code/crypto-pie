@@ -1426,3 +1426,36 @@ function trailState(candles, days, price, now){
   if(price > high){ high = price; at = now; }
   return {high, at, price, drop: (1 - price / high) * 100, covered: Math.round((now - first) / 864e5)};
 }
+
+/* ================= 提醒清單的分組與排序（只影響顯示，不改提醒） ================= */
+const ALERT_GLOBAL = '__global'; // 沒有指定幣種的提醒：配置偏離、穩定幣比例、總資產、總損益…
+const alertState = a => a.done ? 'done' : a.active ? 'on' : a.triggeredAt ? 'hit' : 'off';
+// 已觸發、還沒處理；漲跌幅提醒會自己重新啟用，不算（和分頁標籤的紅點一致）
+const alertPending = a => alertState(a) === 'hit' && a.kind !== 'chg';
+// 清單段落：0 賣出、1 買回、2 其他
+const alertSection = a => a.act === 'sell' ? 0 : a.act === 'buy' ? 1 : 2;
+// 門檻換成美元，TWD 與 USD 的提醒才能一起排；不是價格的提醒（回落、MVRV、占比…）回傳 null
+const alertUsd = (a, rate) => a.kind === 'coin' && a.value > 0 ? (a.cur === 'USD' ? Number(a.value) : Number(a.value) / rate) : null;
+// 賣出由低到高、買回由高到低；其他：≥ 由低到高，再來 ≤ 由高到低。不是價格的排在同一段最後，維持建立順序
+function sortAlerts(list, rate){
+  const key = a => { const s = alertSection(a), v = alertUsd(a, rate), down = s === 1 || (s === 2 && a.op === 'below'); return [s, v === null ? 1 : 0, v !== null && s === 2 && down ? 1 : 0, v === null ? 0 : down ? -v : v]; };
+  return list.map((a, i)=>({a, k: [...key(a), i]})).sort((x, y)=>{ for(let i = 0; i < x.k.length; i++) if(x.k[i] !== y.k[i]) return x.k[i] - y.k[i]; return 0; }).map(x=>x.a);
+}
+// 依幣種分組：照 order（持倉順序）排，其他幣接在後面，全域提醒放最後
+function groupAlerts(list, order){
+  const m = new Map();
+  for(const a of list){ const k = a.coin || ALERT_GLOBAL; if(!m.has(k)) m.set(k, []); m.get(k).push(a); }
+  const rank = k => k === ALERT_GLOBAL ? Infinity : order.includes(k) ? order.indexOf(k) : order.length;
+  return [...m].map(([key, items])=>({key, items})).sort((x, y)=>rank(x.key) === rank(y.key) ? 0 : rank(x.key) - rank(y.key));
+}
+// 下一階：監控中的價格提醒裡離現價最近的 {a, dist: 距現價 %}；沒有回傳 null
+function nextTier(list, usd, rate){
+  let best = null;
+  if(usd > 0) for(const a of list){
+    const v = alertState(a) === 'on' ? alertUsd(a, rate) : null;
+    if(v === null) continue;
+    const dist = (v / usd - 1) * 100;
+    if(!best || Math.abs(dist) < Math.abs(best.dist)) best = {a, dist};
+  }
+  return best;
+}
