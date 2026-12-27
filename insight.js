@@ -283,13 +283,15 @@ function renderAlertTemplates(){
 }
 // 同樣對象的範本提醒只留一個：已經有就更新門檻並重新啟用
 function putAlert(a, same){
+  if('note' in a) normalizeAlert(a);
   const old = priceAlerts.find(same);
+  if(old){ delete old.done; delete old.off; if(!a.note) delete a.note; } // 沒填備註時保留原本的
   if(old) Object.assign(old, a, {active: true, triggeredAt: null, hitValue: null, armedAt: Date.now()});
   else priceAlerts.push(Object.assign({id: newPfId(), coin: null, active: true, triggeredAt: null}, a));
   return !!old;
 }
 function addAlertTemplate(kind){
-  const st = $('tpl-status'), num = id => parseFloat($(id).value);
+  const st = $('tpl-status'), num = id => parseFloat($(id).value), noteEl = $(`tpl-${kind}-note`), note = noteEl.value;
   let msg = '';
   if(kind === 'cost'){
     const sel = $('tpl-cost-coin').value, buf = num('tpl-cost-buf') || 0;
@@ -298,23 +300,24 @@ function addAlertTemplate(kind){
     const ids = sel === '__all' ? [...$('tpl-cost-coin').options].map(o=>o.value).filter(v=>v !== '__all') : [sel];
     // 已經低於門檻的建立後會馬上觸發，沒有意義
     const below = ids.filter(id=>{ const t = priceOf(lastPrices, id).twd; return t > 0 && t <= costAlertValue(id, buf); }), add = ids.filter(id=>!below.includes(id));
-    for(const id of add) putAlert({kind: 'coin', tpl: 'cost', buf, coin: id, op: 'below', cur: 'TWD', value: costAlertValue(id, buf)}, a=>a.tpl === 'cost' && a.coin === id);
+    for(const id of add) putAlert({kind: 'coin', tpl: 'cost', buf, coin: id, op: 'below', cur: 'TWD', value: costAlertValue(id, buf), note}, a=>a.tpl === 'cost' && a.coin === id);
     msg = (add.length ? `已建立 ${add.map(coinSymbol).join('、')} 的提醒；之後加碼或減碼，門檻會跟著均價更新。` : '沒有建立提醒。') + (below.length ? `${below.map(coinSymbol).join('、')} 目前價格已經低於這個門檻，沒有建立（可以把「再低」調大一點）。` : '');
     if(!add.length){ st.textContent = '⚠ ' + msg; return; }
   }else if(kind === 'drift'){
     const v = num('tpl-drift-v'), pf = portfolios.find(p=>p.id === $('tpl-drift-pf').value) || curPf() || portfolios[0];
     if(!(v > 0 && v < 100)){ st.textContent = '⚠ 請輸入 0 到 100 之間的百分比。'; return; }
-    putAlert({kind: 'drift', pf: pf.id, op: 'above', cur: '%', value: v}, a=>a.kind === 'drift' && a.pf === pf.id);
+    putAlert({kind: 'drift', pf: pf.id, op: 'above', cur: '%', value: v, note}, a=>a.kind === 'drift' && a.pf === pf.id);
     const sum = Object.values(pf.target).reduce((t, x)=>t + Number(x || 0), 0);
     msg = `已建立「${pf.name}」偏離目標 ≥ ${v}% 的提醒。${Math.abs(sum - 100) > 0.01 ? '⚠ 目標 % 合計還不是 100%，填好後才會開始檢查。' : ''}`;
   }else{
     const v = num('tpl-stable-v');
     if(!(v > 0 && v < 100)){ st.textContent = '⚠ 請輸入 0 到 100 之間的百分比。'; return; }
-    putAlert({kind: 'stable', op: 'below', cur: '%', value: v}, a=>a.kind === 'stable');
+    putAlert({kind: 'stable', op: 'below', cur: '%', value: v, note}, a=>a.kind === 'stable');
     const cur = stableShareNow();
     msg = `已建立穩定幣占比 ≤ ${v}% 的提醒。${cur !== null ? `目前是 ${cur.toFixed(1)}%${cur <= v ? '，已經低於門檻，下次更新價格就會觸發' : ''}。` : ''}${workerOn() && !(workerCfg.v >= 2) ? '你的 Cloudflare Worker 是舊版，看不懂這種提醒，在更新 Worker 之前只有網頁開著時才會檢查。' : ''}`;
   }
   savePriceAlerts();
+  noteEl.value = '';
   renderAlerts();
   st.textContent = msg;
   if('Notification' in window && Notification.permission === 'default') Notification.requestPermission();

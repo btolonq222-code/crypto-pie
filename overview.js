@@ -353,7 +353,7 @@ function renderSyncOverview(){
       rows.push(['鏈上錢包', `${wallets.length} 個地址（明細見「帳戶同步」分頁）`, `上次成功查詢：${when(Math.max(...ts))}${bad ? `<br><span class="warn">⚠ ${bad} 個地址查詢失敗</span>` : ''}`]);
     }
   }
-  const on = priceAlerts.filter(a=>a.active).length, hit = priceAlerts.filter(a=>!a.active && a.triggeredAt).length, chk = Number(loadJSON('alert_checked', 0)) || 0;
+  const on = priceAlerts.filter(a=>a.active).length, hit = priceAlerts.filter(a=>!a.active && !a.done && a.triggeredAt).length, chk = Number(loadJSON('alert_checked', 0)) || 0;
   full.push(['提醒', !priceAlerts.length ? '<span class="muted">尚未建立，可以用「提醒」分頁的常用範本</span>' : `${on} 個監控中${hit ? `、<span class="warn">${hit} 個已觸發</span>（重新啟用後才會再檢查）` : ''}`,
     priceAlerts.length ? `上次檢查：${chk ? fmtTime(chk) : '還沒檢查'}` : '-', !priceAlerts.length ? 'off' : on ? 'ok' : 'wait']);
   const pl = loadJSON('push_last', null), chs = [pushCfg.tgToken && pushCfg.tgChat ? 'Telegram' : '', pushCfg.dcHook ? 'Discord' : ''].filter(Boolean);

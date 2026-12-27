@@ -768,7 +768,7 @@ module.exports = ({test, section, run, eq, near, ok, setPortfolio})=>{
     const w = await import('../worker/crypto-pie-worker.mjs'), now = Date.now();
     const cfg = w.sanitizeConfig({alerts: [{id: 's', kind: 'stable', op: 'below', cur: '%', value: 10, desc: '穩定幣'}], holdings: {bitcoin: 1, tether: 5}, stables: ['tether']});
     const px = t => ({bitcoin: {usd: 95, twd: 95}, tether: {usd: t, twd: t}});
-    eq([cfg.stables, w.evaluate(cfg, px(1), {}, now).messages.length, w.evaluate(cfg, px(5), {}, now).messages.length, w.evaluate(cfg, {bitcoin: {usd: 1, twd: 1}}, {}, now).messages.length, w.WORKER_VER], [['tether'], 1, 0, 0, 3]);
+    eq([cfg.stables, w.evaluate(cfg, px(1), {}, now).messages.length, w.evaluate(cfg, px(5), {}, now).messages.length, w.evaluate(cfg, {bitcoin: {usd: 1, twd: 1}}, {}, now).messages.length, w.WORKER_VER], [['tether'], 1, 0, 0, 4]);
   });
 
   section('第三批：定期定額週期、來源與篩選、疑似重複、隱私');
@@ -856,5 +856,117 @@ module.exports = ({test, section, run, eq, near, ok, setPortfolio})=>{
       const d = await fetchCandles('bitcoin', '1d'); globalThis.apiFetch = async()=>{ throw new Error('x'); }; let err = ''; try{ await fetchCandles('bitcoin', '1d'); }catch(e){ err = e.message; }
       globalThis.apiFetch = _a; globalThis.exchangeSymbol = _e; return [d.ex, d.candles.length, urls.length, err]; })()`);
     eq(c, ['coingecko', 1, 3, 'x'], 'OKX 價格差太多（同代號的別的幣）不採用');
+  });
+
+  section('提醒計畫：備註、底倉、執行紀錄、回落、指標');
+  const seed = extra => { setPortfolio({id: 'p1', name: 'A', cryptos: ['bitcoin'], holding: {bitcoin: 1}, cost: {bitcoin: 1000000}, target: {}, txs: []});
+    run(`activePf = 'p1'; privacyOn = false; lastPrices = {bitcoin: {usd: 100000, twd: 3000000, chg24: 0, ts: Date.now()}}; floors = {}; execLog = []; indCache = {}; priceAlerts = []; triggerLog = []; localStorage.removeItem('exec_tax_warned'); ${extra || ''}`); };
+  const done = ()=>run(`floors = {}; execLog = []; indCache = {}; priceAlerts = []; triggerLog = []; lastPrices = {}; localStorage.removeItem('exec_tax_warned'); for(const k of Object.keys(trailMem)) delete trailMem[k]; ['coin_floors', 'exec_log', 'ind_cache', 'price_alerts'].forEach(k=>localStorage.removeItem(k))`);
+  test('底倉 40%、賣 15% = 0.09；比例換成固定數量；已達底倉不給負數', ()=>{
+    seed(`floors = {bitcoin: makeFloor('pct', 40, 1, 5)}`);
+    eq(run(`[floors.bitcoin.qty, alertPlanOf({coin: 'bitcoin', act: 'sell', pct: 15}).qty, alertPlanOf({coin: 'bitcoin', act: 'sell', pct: 15}).avail]`), [0.4, 0.09, 0.6]);
+    ok(/賣出可賣部位的 15% ≈ 0.09 BTC/.test(run(`alertPlanText({coin: 'bitcoin', act: 'sell', pct: 15})`)));
+    eq(run(`portfolios[0].holding.bitcoin = 0.9; [floors.bitcoin.qty, alertPlanOf({coin: 'bitcoin', act: 'sell', pct: 10}).qty]`), [0.4, 0.05], '持倉變少，底倉不變');
+    for(const h of [0.4, 0.3, 0]){ const t = run(`portfolios[0].holding.bitcoin = ${h}; alertPlanText({coin: 'bitcoin', act: 'sell', pct: 15})`); ok(t.startsWith('已達底倉，不再賣出') && !/-\d|≈/.test(t), t); }
+    eq(run(`floors = {}; portfolios[0].holding.bitcoin = 1; alertPlanOf({coin: 'bitcoin', act: 'sell', pct: 15}).qty`), 0.15, '沒設底倉全倉可賣');
+    eq(run(`[makeFloor('pct', 101, 1), makeFloor('qty', -1, 1), makeFloor('pct', 40, 0), normalizeFloors({a: {qty: 'x'}, b: {mode: 'qty', qty: 0.5}})]`), [null, null, null, {b: {mode: 'qty', qty: 0.5, at: 0}}]);
+    done();
+  });
+  test('標記已執行：下一階重算、不再提醒；持倉更新後不重複扣；撤銷後維持暫停', ()=>{
+    seed(`floors = {bitcoin: makeFloor('pct', 40, 1, 5)}; priceAlerts = [{id: 'a', kind: 'coin', coin: 'bitcoin', op: 'above', cur: 'USD', value: 90000, act: 'sell', pct: 15, active: true}, {id: 'b', kind: 'coin', coin: 'bitcoin', op: 'above', cur: 'USD', value: 200000, act: 'sell', pct: 20, active: true}]`);
+    run(`checkAlerts(lastPrices, true)`); eq(run(`[priceAlerts[0].active, priceAlerts[0].hitPx.usd]`), [false, 100000]);
+    eq(run(`recordExec(priceAlerts[0], {side: 'sell', price: '100000', cur: 'USD', qty: '0.09', date: localDateStr(), pend: '1'})`), '');
+    near(run(`alertPlanOf(priceAlerts[1]).qty`), 0.102, 1e-12, '(1 − 0.09 − 0.4) × 20%');
+    eq(run(`[!!priceAlerts[0].done, totalQty('bitcoin'), execLog[0].twd, execLog[0].cost]`), [true, 1, 3000000, 1000000], '不改持倉');
+    const n = run(`triggerLog.length`); run(`checkAlerts(lastPrices, true)`); eq(run(`[triggerLog.length, priceAlerts[0].active]`), [n, false]);
+    eq(run(`(()=>{ const v = workerCfg.v; workerCfg.v = 4; const c = buildWorkerConfig(); workerCfg.v = v; return [c.alerts.map(a=>a.id).join(), c.eff.bitcoin, c.floors.bitcoin]; })()`), ['b', 0.91, 0.4]);
+    run(`portfolios[0].holding.bitcoin = 0.91; settleExecs()`); near(run(`alertPlanOf(priceAlerts[1]).qty`), 0.102, 1e-12); eq(run(`!!execLog[0].pend`), false);
+    run(`deleteExec(execLog[0].id)`); eq(run(`[execLog.length, 'done' in priceAlerts[0], priceAlerts[0].active, priceAlerts[0].off]`), [0, false, false, true]);
+    ok(run(`recordExec(priceAlerts[0], {side: 'sell', price: '', qty: '1', date: localDateStr()})`)); eq(run(`execLog.length`), 0);
+    done();
+  });
+  test('多筆未反映的紀錄依序比對；買回以尚未買回的數量計算', ()=>{
+    eq(run(`(()=>{ const l = [{coin: 'x', side: 'sell', qty: 0.1, pend: true, base: 1}, {coin: 'x', side: 'sell', qty: 0.2, pend: true, base: 1}], out = [];
+      out.push(settleExecList(l, 'x', 1), pendingQty(l, 'x').toFixed(2)); out.push(settleExecList(l, 'x', 0.9), pendingQty(l, 'x').toFixed(2)); out.push(settleExecList(l, 'x', 0.7), pendingQty(l, 'x')); return out; })()`), [false, '-0.30', true, '-0.20', true, 0]);
+    seed(`execLog = [{id: 's', coin: 'bitcoin', side: 'sell', qty: 0.2, twd: 3000000, usd: 100000, date: '2024-01-01'}, {id: 's2', coin: 'bitcoin', side: 'sell', qty: 0.2, twd: 3600000, usd: 120000, date: '2024-01-02'}]`);
+    eq(run(`[soldStats(execLog, 'bitcoin').avgUsd, alertPlanOf({coin: 'bitcoin', act: 'buy', pct: 25}).qty, alertPlanOf({coin: 'bitcoin', act: 'buy', amt: 30000}).qty]`), [110000, 0.1, 0.01]);
+    run(`execLog.push({id: 'k', coin: 'bitcoin', side: 'buy', qty: 0.2, twd: 1, usd: 1, date: '2024-02-01'})`); eq(run(`alertPlanOf({coin: 'bitcoin', act: 'buy', pct: 25}).qty`), 0.05);
+    ok(run(`alertPlanText({coin: 'bitcoin', act: 'buy', pct: 25})`).startsWith('買回') && run(`(execLog = [], alertPlanText({coin: 'bitcoin', act: 'buy', pct: 25}))`).includes('沒有'));
+    done();
+  });
+  test('年度已實現獲利：驗算、缺均價不當 0、境內不計入海外、80 萬與 100 萬各提醒一次', ()=>{
+    const x = (o)=>JSON.stringify(Object.assign({id: 'e', coin: 'bitcoin', side: 'sell', qty: 0.5, twd: 3000000, usd: 1, cost: 1000000, date: '2024-05-01', pf: 'zz', region: 'overseas'}, o));
+    eq(run(`execYear([${x({})}, ${x({qty: 0.1, cost: 3500000})}, ${x({cost: null})}, ${x({region: 'domestic', qty: 0.1})}, ${x({date: '2023-05-01'})}, ${x({side: 'buy'})}], 2024)`), {n: 4, unknown: 1, overseas: 950000, domestic: 200000, total: 1150000});
+    seed(`globalThis.__s = []; globalThis.__sp = sendPush; sendPush = t=>{ __s.push(t); }; Object.assign(pushCfg, {tgToken: '1:x', tgChat: '1', alerts: true}); execLog = [normalizeExec(Object.assign(${x({qty: 0.41})}, {date: localDateStr()}))]; checkExecTax(); checkExecTax()`);
+    eq(run(`[__s.length, execTax().level, execTax().overseas]`), [1, 1, 820000]); ok(run(`__s[0]`).includes('820,000') && run(`__s[0]`).includes('估算'));
+    run(`execLog.push(normalizeExec(Object.assign(${x({qty: 0.1})}, {date: localDateStr()}))); checkExecTax()`); ok(run(`__s.length === 2 && __s[1].includes('已達')`));
+    ok(!run(`execTaxText(execTax(), true)`).includes('1,020,000'));
+    run(`sendPush = __sp; Object.assign(pushCfg, {tgToken: '', tgChat: ''})`); done();
+    seed(`portfolios[0].cost = {}`); eq(run(`[execProfitText(normalizeExec(${x({cost: null, pf: 'p1'})})), execTax(2024).total]`), ['｜獲利無法計算（沒有買入均價）', 0]); done();
+  });
+  test('備註：整理與長度；舊備份沒有新欄位時照常匯入、保留底倉與執行紀錄', ()=>{
+    eq(run(`[normalizeNote(' a\\n b ' ), normalizeNote('賣'.repeat(300)).length, normalizeAlert({id: 1, note: ' ', act: 'x', pct: 500})]`), ['a b', 200, {id: 1}]);
+    seed(`floors = {bitcoin: {mode: 'qty', qty: 0.5, at: 1}}; priceAlerts = [{id: 'n', kind: 'total', op: 'above', cur: 'TWD', value: 9e9, active: true, note: '看盤'}]`);
+    const b = JSON.parse(run(`JSON.stringify(buildBackup())`)); eq([b.floors.bitcoin.qty, b.exec_log, b.price_alerts[0].note], [0.5, [], '看盤']);
+    const old = {version: 3, portfolios: b.portfolios, active_portfolio: 'p1', price_alerts: [{id: 'o', kind: 'coin', coin: 'bitcoin', op: 'above', cur: 'USD', value: 5e6, active: true, triggeredAt: null}]};
+    ok(run(`applyBackupData(${JSON.stringify(old)})`)); eq(run(`[floors.bitcoin.qty, priceAlerts]`), [0.5, old.price_alerts]);
+    run(`floors = {}`); ok(run(`applyBackupData(${JSON.stringify(b)})`)); eq(run(`[floors.bitcoin.qty, priceAlerts[0].note, portfolios[0].holding.bitcoin]`), [0.5, '看盤', 1]);
+    done();
+  });
+  test('推播：網頁與 Worker 都有備註、動作與數量；兩邊文字相同；隱藏金額時數量是 ****', async ()=>{
+    const w = await W();
+    seed(`floors = {bitcoin: {mode: 'qty', qty: 0.4, at: 1}}; globalThis.__s = []; globalThis.__sp = sendPush; sendPush = t=>{ __s.push(t); }; Object.assign(pushCfg, {tgToken: '1:x', tgChat: '1', alerts: true, mask: 'off'});
+      priceAlerts = [{id: 'a', kind: 'coin', coin: 'bitcoin', op: 'above', cur: 'USD', value: 90000, act: 'sell', pct: 15, note: '賣到 <b>MAX</b>', active: true}, {id: 'b', kind: 'coin', coin: 'bitcoin', op: 'below', cur: 'USD', value: 100000, act: 'buy', amt: 3000, active: true}]`);
+    const mk = (v, mask) => w.sanitizeConfig(JSON.parse(run(`(()=>{ const o = [workerCfg.v, pushCfg.mask]; workerCfg.v = ${v}; pushCfg.mask = '${mask}'; const c = JSON.stringify(buildWorkerConfig()); [workerCfg.v, pushCfg.mask] = o; return c; })()`)));
+    const c4 = mk(4, 'off'), c3 = mk(3, 'off'), cm = mk(4, 'on'), px = {bitcoin: {usd: 100000, twd: 3000000, chg24: 0}};
+    run(`checkAlerts(lastPrices, true)`); const page = run(`__s`), m = w.evaluate(c4, px, {}, T0).messages;
+    for(const t of [page[0], m[0]]) ok(t.includes('🔴賣出') && t.includes('0.09 BTC') && t.includes('📝 賣到 <b>MAX</b>'), t);
+    for(const t of [page[1], m[1]]) ok(t.includes('🟢買回') && t.includes('0.001 BTC'), t);
+    ok(c3.alerts[0].desc.includes('備註：賣到') && !c3.alerts[0].note, '舊版 Worker：備註接在說明後面');
+    const h = w.evaluate(cm, px, {}, T0).messages[0]; ok(h.includes('15%') && h.includes('****') && !h.includes('0.09') && h.includes('📝'), h);
+    for(const p of [{act: 'sell', pct: 15, qty: 0.09, avail: 0.6, floor: 0.4}, {act: 'sell', atFloor: true, hold: 0.3, floor: 0.4}, {act: 'buy', pct: 5, sold: 1, qty: 0.05}, {act: 'buy', amt: 5, qty: null}]) for(const k of [true, false])
+      eq(w.planText(p, 'BTC', 'T', k), run(`planText(${JSON.stringify(p)}, 'BTC', 'T', ${k})`));
+    ok(w.evaluate({...c4, floors: {bitcoin: 2}}, px, {}, T0).messages[0].includes('已達底倉，不再賣出'));
+    run(`sendPush = __sp; Object.assign(pushCfg, {tgToken: '', tgChat: '', mask: 'auto'})`); done();
+  });
+  test('回落提醒：假價格序列觸發後暫停，回看期間外的高點不算（網頁與 Worker）', async ()=>{
+    const w = await W(), D = 864e5, bars = [[-120, 200000], [-60, 100000], [-1, 90000]].map(([d, high])=>({t: Math.floor(T0 / D) * D + d * D, high}));
+    const cfg = {...baseCfg(), alerts: [{id: 't', kind: 'trail', coin: 'bitcoin', value: 15, days: 90, desc: 'BTC 回落 15%', act: 'sell', pct: 10, note: '賣下一階'}], eff: {bitcoin: 1}, floors: {bitcoin: 0.4}};
+    const at = (usd, st, now = T0) => w.evaluate(cfg, {...wpx, bitcoin: {usd, twd: usd * 32, chg24: 0}}, st, now, {bitcoin: bars});
+    eq(at(86000, {}).messages.length, 0, '回落 14%'); const r = at(84000, {});
+    ok(r.messages.length === 1 && ['高點 US$ 100,000', '目前 US$ 84,000', '回落 16.00%', '0.06 BTC', '📝 賣下一階'].every(x=>r.messages[0].includes(x)), r.messages[0]);
+    eq([r.state.fired.t.high, at(80000, r.state, T0 + 3e5).messages.length], [100000, 0], '觸發後暫停');
+    eq(w.evaluate(cfg, wpx, {}, T0).messages.length, 0, '沒有最高價資料就不判斷');
+    eq(w.trailState(bars, 90, 84000, T0), run(`trailState(${JSON.stringify(bars)}, 90, 84000, ${T0})`)); eq(w.trailState(bars, 90, 110000, T0).drop, 0);
+    seed(`trailMem.bitcoin = {ts: Date.now(), name: 'x', err: '', candles: [{t: Date.now() - 200 * 864e5, high: 900000}, {t: Date.now() - 30 * 864e5, high: 125000}]}; priceAlerts = [normalizeAlert({id: 't', kind: 'trail', coin: 'bitcoin', op: 'above', cur: '%', value: 15, days: 90, active: true})]; checkAlerts(lastPrices, true)`);
+    eq(run(`[priceAlerts[0].active, priceAlerts[0].high, Math.round(priceAlerts[0].hitValue)]`), [false, 125000, 20]); const n = run(`triggerLog.length`); run(`checkAlerts(lastPrices, true)`); eq(run(`triggerLog.length`), n);
+    done();
+  });
+  test('MVRV／NUPL：換算、資料太舊不判斷、來源與時間、抓取失敗（網頁與 Worker）', async ()=>{
+    const w = await W(), kv = new Map(), day = t => new Date(t).toISOString().slice(0, 10) + 'T00:00:00.000000000Z';
+    const env = {CP_KV: {get: async k=>kv.has(k) ? JSON.parse(kv.get(k)) : null, put: async (k, v)=>{ kv.set(k, v); }}};
+    const cfg = w.sanitizeConfig({...baseCfg(), push: {tgToken: '1:a', tgChat: '1'}, alerts: [{id: 'm', kind: 'mvrv', coin: 'bitcoin', cm: 'btc', op: 'above', value: 3.5, desc: 'BTC MVRV ≥ 3.5', note: '看頂'}, {id: 'n', kind: 'nupl', coin: 'bitcoin', cm: 'btc', op: 'above', value: 0.75, desc: 'NUPL'},
+      {id: 't', kind: 'trail', coin: 'bitcoin', value: 10, days: 30, desc: '回落'}]});
+    kv.set('config', JSON.stringify(cfg));
+    const real = globalThis.fetch, sent = [], hits = []; let mode = 'ok';
+    globalThis.fetch = async (u, init)=>{ u = String(u); hits.push(u.split('/')[2]);
+      if(u.includes('coingecko.com')) return new Response(JSON.stringify({bitcoin: {usd: 60000, twd: 1950000}, ethereum: {usd: 3000, twd: 97500}}));
+      if(u.includes('coinmetrics')) return mode === 'ok' ? new Response(JSON.stringify({data: [{asset: 'btc', time: day(T0 - 864e5), CapMVRVCur: '3.6'}]})) : new Response('', {status: 503});
+      if(u.includes('binance')) return new Response('', {status: 451});
+      if(u.includes('okx')) return new Response(JSON.stringify({data: [[T0 - 864e5, 1, '70000', 1, '60500']]}));
+      sent.push(JSON.parse(init.body).text); return new Response('{}'); };
+    try{
+      mode = 'bad'; let r = await w.runCheck(env, T0); eq(r.sent, 1); ok(/Coin Metrics HTTP 503/.test(r.error) && sent[0].includes('回落 14.29%'), r.error);
+      mode = 'ok'; r = await w.runCheck(env, T0 + 3e5); eq([r.sent, r.error], [1, '']);
+      ok(['MVRV 3.600', '資料日期 2024-06-09', 'Coin Metrics', '📝 看頂'].every(x=>sent[1].includes(x)), sent[1]);
+      const n = hits.filter(x=>x.includes('coinmetrics')).length; await w.runCheck(env, T0 + 6e5); eq(hits.filter(x=>x.includes('coinmetrics')).length, n, '3 小時內不重抓');
+    }finally{ globalThis.fetch = real; }
+    const ev = (v, op, value, age) => w.evaluate({...baseCfg(), alerts: [{id: 'n', kind: 'nupl', coin: 'bitcoin', cm: 'btc', op, value, desc: 'x'}]}, wpx, {ind: {btc: {v, time: new Date(T0 - age * 864e5).toISOString(), at: T0}}}, T0).messages.length;
+    eq([ev(4, 'above', 0.75, 1), ev(0.8, 'below', 0, 1), ev(4, 'above', 0.75, 5)], [1, 1, 0], '太舊的資料不判斷');
+    seed(`priceAlerts = [{id: 'm', kind: 'mvrv', coin: 'bitcoin', op: 'above', cur: '', value: 3.5, active: true}]; globalThis.__f = apiFetch; apiFetch = async ()=>{ throw new Error('斷線'); }`);
+    await run(`ensurePlanData()`); ok(run(`planDataHtml(priceAlerts[0])`).includes('抓取失敗')); run(`checkAlerts(lastPrices, true)`); ok(run(`priceAlerts[0].active`));
+    run(`indErrAt = 0; apiFetch = async ()=>({ok: true, json: async()=>({data: [{asset: 'btc', time: new Date(Date.now() - 864e5).toISOString(), CapMVRVCur: '3.6'}]})})`);
+    ok(await run(`ensurePlanData()`)); const h = run(`planDataHtml(priceAlerts[0])`); ok(/MVRV 3\.600/.test(h) && /資料日期/.test(h) && /Coin Metrics/.test(h) && /取得/.test(h));
+    run(`checkAlerts(lastPrices, true); apiFetch = __f`); eq(run(`priceAlerts[0].active`), false); done();
   });
 };

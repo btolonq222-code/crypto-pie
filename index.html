@@ -21,7 +21,7 @@
   </script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3"></script>
   <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-datalabels@2.2.0"></script>
-  <link rel="stylesheet" href="app.css?v=9">
+  <link rel="stylesheet" href="app.css?v=11">
 </head>
 <body>
   <div class="container">
@@ -446,11 +446,11 @@
       <div class="section-box">
         <div class="sub-title" style="margin-top:0;">常用範本</div>
         <div class="tpl-grid">
-          <div class="tpl"><b>跌破買入均價</b><div class="alert-form"><select id="tpl-cost-coin" aria-label="跌破買入均價：幣種"></select><label>再低 <input type="number" id="tpl-cost-buf" min="0" max="99" step="any" value="0" style="width:60px;"> %</label><button class="btn" onclick="addAlertTemplate('cost')">建立</button></div>
+          <div class="tpl"><b>跌破買入均價</b><div class="alert-form"><select id="tpl-cost-coin" aria-label="跌破買入均價：幣種"></select><label>再低 <input type="number" id="tpl-cost-buf" min="0" max="99" step="any" value="0" style="width:60px;"> %</label><input type="text" class="note-input" id="tpl-cost-note" maxlength="200" placeholder="備註（選填）：觸發時要做什麼" aria-label="備註"><button class="btn" onclick="addAlertTemplate('cost')">建立</button></div>
             <div class="muted">價格低於你的平均成本時通知；加碼後門檻會跟著均價更新。</div></div>
-          <div class="tpl"><b>配置偏離目標</b><div class="alert-form"><select id="tpl-drift-pf" aria-label="配置偏離目標：投資組合"></select><label>超過 <input type="number" id="tpl-drift-v" min="0" max="99" step="any" value="5" style="width:60px;"> %</label><button class="btn" onclick="addAlertTemplate('drift')">建立</button></div>
+          <div class="tpl"><b>配置偏離目標</b><div class="alert-form"><select id="tpl-drift-pf" aria-label="配置偏離目標：投資組合"></select><label>超過 <input type="number" id="tpl-drift-v" min="0" max="99" step="any" value="5" style="width:60px;"> %</label><input type="text" class="note-input" id="tpl-drift-note" maxlength="200" placeholder="備註（選填）：觸發時要做什麼" aria-label="備註"><button class="btn" onclick="addAlertTemplate('drift')">建立</button></div>
             <div class="muted">任何一個幣的占比和目標差太多時通知，提醒你該再平衡了。</div></div>
-          <div class="tpl"><b>穩定幣比例過低</b><div class="alert-form"><label>低於 <input type="number" id="tpl-stable-v" min="0" max="99" step="any" value="10" style="width:60px;"> %</label><button class="btn" onclick="addAlertTemplate('stable')">建立</button></div>
+          <div class="tpl"><b>穩定幣比例過低</b><div class="alert-form"><label>低於 <input type="number" id="tpl-stable-v" min="0" max="99" step="any" value="10" style="width:60px;"> %</label><input type="text" class="note-input" id="tpl-stable-note" maxlength="200" placeholder="備註（選填）：觸發時要做什麼" aria-label="備註"><button class="btn" onclick="addAlertTemplate('stable')">建立</button></div>
             <div class="muted">手上的穩定幣（可以加碼的現金）占總資產太少時通知。</div></div>
         </div>
         <div id="tpl-status" style="font-size:14px;margin:4px 0;" role="status" aria-live="polite"></div>
@@ -459,13 +459,40 @@
           當
           <select id="alert-target" aria-label="提醒對象"></select>
           <select id="alert-op" aria-label="條件"><option value="above">≥</option><option value="below">≤</option></select>
-          <select id="alert-cur" aria-label="單位"><option value="TWD">TWD</option><option value="USD">USD</option><option value="PCT">24h 漲跌 %</option><option value="PNL">未實現損益 %</option><option value="SHARE">占總資產 %</option></select>
+          <select id="alert-cur" aria-label="單位"><option value="TWD">TWD</option><option value="USD">USD</option><option value="PCT">24h 漲跌 %</option><option value="PNL">未實現損益 %</option><option value="SHARE">占總資產 %</option><option value="TRAIL">從近期高點回落 %</option><option value="MVRV">MVRV 指標</option><option value="NUPL">NUPL 指標</option></select>
           <input type="number" id="alert-value" step="any" placeholder="數值" aria-label="提醒數值">
+          <label id="alert-days-row" hidden>回看 <input type="number" id="alert-days" min="1" max="300" step="1" value="90" style="width:70px;"> 天內的最高價</label>
+        </div>
+        <div class="alert-form">
+          <label id="alert-act-row">觸發時 <select id="alert-act"><option value="">只提醒</option><option value="sell">賣出</option><option value="buy">買回</option></select></label>
+          <label id="alert-pct-row" hidden><span id="alert-pct-label">賣出可賣部位的</span> <input type="number" id="alert-pct" min="0" max="100" step="any" placeholder="選填" style="width:80px;"> %</label>
+          <label id="alert-amt-row" hidden>或金額 NT$ <input type="number" id="alert-amt" min="0" step="any" placeholder="選填" style="width:110px;"></label>
+          <label id="alert-below-row" hidden>門檻設在賣出均價（<span id="alert-below-avg"></span>）下方 <input type="number" id="alert-below" min="0" max="99" step="any" placeholder="例如 30" style="width:90px;"> %</label>
+          <input type="text" class="note-input" id="alert-note" maxlength="200" placeholder="備註（選填）：觸發時要做什麼，例：賣出可賣部分的 10%" aria-label="備註">
           <button class="btn" onclick="addPriceAlert()">新增提醒</button>
         </div>
-        <div class="muted" style="font-size:13px;">每次刷新價格時檢查；觸發後會跳出通知並暫停該提醒，需要時可重新啟用（「24h 漲跌 %」提醒觸發 24 小時後會自動重新啟用）。頁面要保持開啟才會檢查。「配置偏離目標」需要先在表格填好目標 %（合計 100%），任一幣種的占比和目標差超過設定的百分點就提醒。</div>
+        <div id="alert-plan-preview" class="muted" style="font-size:13px;" role="status" aria-live="polite"></div>
+        <div class="muted" style="font-size:13px;">每次刷新價格時檢查；觸發後會跳出通知並暫停該提醒，需要時可重新啟用（「24h 漲跌 %」提醒觸發 24 小時後會自動重新啟用）。頁面要保持開啟才會檢查。「配置偏離目標」需要先在表格填好目標 %（合計 100%），任一幣種的占比和目標差超過設定的百分點就提醒。MVRV（市值 ÷ 已實現市值）與 NUPL（1 − 1/MVRV）來自 <a href="https://coinmetrics.io/" target="_blank" rel="noopener">Coin Metrics</a> 社群資料（CC BY-NC 4.0），每天更新一次。</div>
         <div id="alert-list"></div>
       </div>
+    </div>
+    <div class="section">
+      <h4>底倉（不賣的部位）</h4>
+      <div class="section-box">
+        <div class="alert-form">
+          <select id="floor-coin" aria-label="底倉幣種"></select>
+          <select id="floor-mode" aria-label="底倉設定方式"><option value="qty">固定數量</option><option value="pct">目前持倉的 %</option></select>
+          <input type="number" id="floor-value" min="0" step="any" placeholder="例如 0.5 或 40" aria-label="底倉數值">
+          <button class="btn" onclick="saveFloorForm()">設定底倉</button>
+        </div>
+        <div class="muted" style="font-size:13px;">可賣部位 = 所有投資組合合計持倉 − 底倉，提醒的賣出 % 以可賣部位計算。用 % 設定時，會依現在的持倉換算成固定數量，之後賣出不會跟著縮水；加碼後想調整請重新設定。</div>
+        <div id="floor-status" style="font-size:14px;margin:4px 0;" role="status" aria-live="polite"></div>
+        <div id="floor-list"></div>
+      </div>
+    </div>
+    <div class="section">
+      <h4>執行紀錄與年度獲利估算</h4>
+      <div class="section-box"><div id="exec-summary"></div><div id="exec-list"></div></div>
     </div>
     <div class="section">
       <h4>同步與提醒狀態中心</h4>
@@ -650,9 +677,9 @@
     })();
     // 讀完 IndexedDB 再依序載入 calc.js（計算核心）與 app.js（主程式）；
     // 資料已經搬進 IndexedDB 卻打不開時，停下來提示，不要用空資料啟動
-    const APP_VER = '10'; // 改了任何 .js / app.css 時一起調高，避免瀏覽器快取到舊檔
+    const APP_VER = '11'; // 改了任何 .js / app.css 時一起調高，避免瀏覽器快取到舊檔
     // 依序載入：calc.js（計算核心）→ app.js（主程式）→ 各功能檔；全部載入後才啟動 initApp
-    const APP_FILES = ['calc.js', 'app.js', 'import.js', 'tx-tools.js', 'analysis.js', 'overview.js', 'insight.js', 'kline.js'];
+    const APP_FILES = ['calc.js', 'app.js', 'import.js', 'tx-tools.js', 'analysis.js', 'overview.js', 'insight.js', 'kline.js', 'plan.js'];
     // 可選：載入失敗（網路或防毒軟體誤判攔截）時照常啟動，只有帳戶同步不能用
     const OPTIONAL_FILES = ['accounts.js'];
     function showFatal(html){

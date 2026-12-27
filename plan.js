@@ -1,0 +1,319 @@
+// 提醒計畫：備註、賣出／買回動作、底倉、執行紀錄與年度估算、回落提醒、MVRV／NUPL 指標。計算在 calc.js，initPlan 由 initApp 呼叫。
+
+/* ================= 資料 ================= */
+let floors = normalizeFloors(loadJSON('coin_floors', {}));
+let execLog = (loadJSON('exec_log', []) || []);
+execLog = Array.isArray(execLog) ? execLog.map(normalizeExec).filter(Boolean) : [];
+function saveFloors(){ saveJSON('coin_floors', floors); markLocalChange(); }
+function saveExecs(){ saveJSON('exec_log', execLog); markLocalChange(); }
+// 套用備份：舊備份沒有這兩個欄位時，保留這台裝置現有的底倉與執行紀錄
+function applyPlanBackup(data){
+  if(data.floors && typeof data.floors === 'object'){ floors = normalizeFloors(data.floors); saveJSON('coin_floors', floors); }
+  if(Array.isArray(data.exec_log)){ execLog = data.exec_log.map(normalizeExec).filter(Boolean); saveJSON('exec_log', execLog); }
+  alertForm = null;
+}
+// 持倉已經反映的執行紀錄（匯入、同步或手動改數量之後）不再另外扣
+function settleExecs(){
+  let ch = false;
+  for(const id of new Set(execLog.filter(x=>x.pend).map(x=>x.coin))) if(settleExecList(execLog, id, totalQty(id))) ch = true;
+  if(ch) saveExecs();
+}
+const effHold = id => Math.max(0, +(totalQty(id) + pendingQty(execLog, id)).toPrecision(12));
+const planCtx = id => ({hold: effHold(id), floor: floors[id] ? floors[id].qty : 0, sold: soldStats(execLog, id).left, twd: priceOf(lastPrices, id).twd});
+const alertPlanOf = a => alertPlan(a, a.coin ? planCtx(a.coin) : {});
+const alertPlanText = (a, hide) => planText(alertPlanOf(a), coinSymbol(a.coin || ''), fmtTime(Date.now()), hide);
+
+/* ================= 年度估算 ================= */
+const regionOfExec = x => { const p = portfolios.find(p=>p.id === x.pf); return p ? p.region : x.region; }; // 投資組合的境內外設定改了，跟著新的算
+function execTax(year = localDateStr().slice(0, 4)){
+  // 記錄當時沒有均價、之後補上的：用現在的均價
+  const list = execLog.map(x=>{ if(x.cost || x.side !== 'sell') return x; const p = portfolios.find(p=>p.id === x.pf), c = p ? Number(p.cost[x.coin]) || 0 : 0; return c > 0 ? Object.assign({}, x, {cost: c}) : x; });
+  const r = execYear(list, year, regionOfExec), limit = Number(taxCfg.threshold) > 0 ? Number(taxCfg.threshold) : TAX_DEFAULTS.threshold;
+  return Object.assign(r, {year, limit, level: r.overseas >= limit ? 2 : r.overseas >= limit * 0.8 ? 1 : 0});
+}
+function execTaxText(t, hide){
+  if(!t.level) return '';
+  return `${t.year} 年依執行紀錄估算，海外已實現獲利累計約 NT$ ${hide ? MASK : fmtMoney(t.overseas, 0)}${t.unknown ? `（另有 ${t.unknown} 筆缺均價無法計算）` : ''}，` +
+    `${t.level === 2 ? '已達' : '接近'}全戶海外所得 NT$ ${fmtMoney(t.limit, 0)} 門檻，請注意最低稅負（估算僅供參考，不是正式報稅數字）`;
+}
+// 剛記錄一筆賣出後檢查；每個年度的「接近」「已達」各通知一次。執行紀錄只有網頁知道，所以有 Worker 時也由網頁推播
+function checkExecTax(){
+  const t = execTax(), last = loadJSON('exec_tax_warned', null) || {};
+  if(!t.level || (last.year === t.year && last.level >= t.level)) return;
+  saveJSON('exec_tax_warned', {year: t.year, level: t.level});
+  const full = execTaxText(t, false), safe = execTaxText(t, true);
+  addBanner('⚠ ' + (privacyOn ? safe : full));
+  logEvent('alert', full, {mask: safe});
+  pushRemote('稅務提醒：' + (pushMasked() ? safe : full), true);
+}
+function addBanner(text){
+  const item = document.createElement('div');
+  item.className = 'banner-item';
+  item.innerHTML = `<span style="flex:1;"></span><button class="btn soft">知道了</button>`;
+  item.querySelector('span').textContent = text;
+  item.querySelector('button').onclick = ()=>item.remove();
+  $('alert-banner').appendChild(item);
+}
+
+/* ================= 回落與指標的資料 ================= */
+// Coin Metrics 社群 API 有 MVRV 的幣（CoinGecko id → 資產代號）；免金鑰、CC BY-NC 4.0（非商業使用、要標示來源）
+const CM_ASSETS = {bitcoin: 'btc', ethereum: 'eth', litecoin: 'ltc', dogecoin: 'doge', cardano: 'ada', ripple: 'xrp', 'bitcoin-cash': 'bch', chainlink: 'link', uniswap: 'uni', aave: 'aave',
+  stellar: 'xlm', algorand: 'algo', 'ethereum-classic': 'etc', dash: 'dash', zcash: 'zec'};
+const isInd = k => k === 'mvrv' || k === 'nupl', isPlanKind = k => k === 'trail' || isInd(k);
+const IND_TTL = 3*60*60*1000, IND_STALE = 4*24*60*60*1000, TRAIL_TTL = 60*60*1000, PLAN_RETRY = 5*60*1000;
+let indCache = loadJSON('ind_cache', {}) || {}; // {資產: {v, time: 資料日期, at: 取得時間}}
+let indErr = '', indErrAt = 0;
+const trailMem = {}; // 幣種 → {ts, candles, name, err}
+async function fetchMvrv(assets){
+  const r = await apiFetch(`https://community-api.coinmetrics.io/v4/timeseries/asset-metrics?assets=${assets.join(',')}&metrics=CapMVRVCur&frequency=1d&limit_per_asset=1`, {retries: 1});
+  if(!r.ok) throw new Error('HTTP ' + r.status);
+  const j = await r.json(), out = {};
+  for(const x of Array.isArray(j.data) ? j.data : []){ const v = Number(x.CapMVRVCur); if(v > 0 && x.time) out[x.asset] = {v, time: x.time.slice(0, 19) + 'Z'}; }
+  if(!Object.keys(out).length) throw new Error('沒有資料');
+  return out;
+}
+// 需要時才抓；有抓到新資料回傳 true
+async function ensurePlanData(){
+  const now = Date.now(), on = priceAlerts.filter(a=>a.active && !a.done);
+  let got = false;
+  const jobs = [...new Set(on.filter(a=>a.kind === 'trail').map(a=>a.coin))].filter(id=>{ const c = trailMem[id]; return !c || now - c.ts > (c.err ? PLAN_RETRY : TRAIL_TTL); }).map(async id=>{
+    try{
+      const d = await fetchCandles(id, '1d');
+      if(!d) throw new Error('找不到這個幣的日線資料');
+      trailMem[id] = {ts: now, candles: d.candles, name: d.name, err: ''}; got = true;
+    }catch(e){ trailMem[id] = Object.assign({candles: null}, trailMem[id], {ts: now, err: e.message}); }
+  });
+  const assets = [...new Set(on.filter(a=>isInd(a.kind)).map(a=>CM_ASSETS[a.coin]).filter(Boolean))].sort();
+  if(assets.some(x=>!indCache[x] || now - indCache[x].at > IND_TTL) && now - indErrAt > PLAN_RETRY) jobs.push((async()=>{
+    try{ for(const [k, v] of Object.entries(await fetchMvrv(assets))) indCache[k] = Object.assign(v, {at: now}); indErr = ''; indErrAt = 0; saveJSON('ind_cache', indCache); got = true; }
+    catch(e){ indErr = e.message; indErrAt = now; }
+  })());
+  await Promise.all(jobs);
+  if(jobs.length) renderAlerts();
+  return got;
+}
+// 回落／指標提醒目前的值：{cur, hit, more}；資料不足回傳 null（不判斷）
+function planKindState(a, fresh){
+  if(a.kind === 'trail'){
+    const c = trailMem[a.coin], p = fresh[a.coin];
+    if(!c || !c.candles || !p) return null;
+    const t = trailState(c.candles, a.days, Number(p.usd), Date.now());
+    if(!t) return null;
+    if(t.at > Math.max(...c.candles.map(x=>x.t)) && t.high === t.price) c.candles.push({t: t.at, high: t.high}); // 日線一小時才更新一次，期間的新高先記住
+    return {cur: t.drop, hit: t.drop >= a.value, more: {high: t.high, highAt: t.at}, covered: t.covered};
+  }
+  const m = indCache[CM_ASSETS[a.coin]];
+  if(!m || !(m.v > 0) || !(Date.now() - Date.parse(m.time) < IND_STALE)) return null;
+  const cur = a.kind === 'mvrv' ? m.v : 1 - 1 / m.v;
+  return {cur, hit: a.op === 'above' ? cur >= a.value : cur <= a.value, more: {time: m.time, gotAt: m.at}};
+}
+const usdText = v => `US$ ${fmtMoney(v, v < 1 ? 8 : 2)}`;
+const highText = a => `高點 ${usdText(a.high)}（${new Date(a.highAt).toISOString().slice(0, 10)}）`;
+// 觸發時的補充說明（和 Worker 的推播一致）
+function planKindDetail(a, cur){
+  if(a.kind === 'trail') return a.high ? `${highText(a)}，目前 ${usdText(a.high * (1 - cur / 100))}，回落 ${cur.toFixed(2)}%` : `回落 ${cur.toFixed(2)}%`;
+  return `目前 ${a.kind.toUpperCase()} ${cur.toFixed(3)}${a.time ? `，資料日期 ${a.time.slice(0, 10)}` : ''}，來源 Coin Metrics${a.gotAt ? `，${fmtTime(a.gotAt)} 取得` : ''}`;
+}
+function planKindDesc(a){
+  const who = getCoinDisplayName(a.coin);
+  return a.kind === 'trail' ? `${who} 從近 ${a.days} 天高點回落 ≥ ${a.value}%` : `${who} ${a.kind.toUpperCase()} ${a.op === 'above' ? '≥' : '≤'} ${a.value}`;
+}
+// 清單上的資料來源與更新時間；抓不到時說明，不拿舊值或假資料頂替
+function planDataHtml(a){
+  if(!isPlanKind(a.kind) || a.done) return '';
+  if(a.kind === 'trail'){
+    if(!a.active) return '';
+    const c = trailMem[a.coin], s = lastPrices[a.coin] ? planKindState(a, lastPrices) : null;
+    const bad = c && c.err ? `<span class="warn">⚠ 最高價抓取失敗（${esc(c.err)}），稍後重試</span>` : '';
+    if(!s) return bad || '等待最高價資料（下次更新價格時檢查）';
+    return `${esc(highText(s.more))}，目前回落 ${s.cur.toFixed(2)}%｜來源 ${esc(c.name)} 日線，${fmtTime(c.ts)} 更新${s.covered < a.days - 1 ? `（只有 ${s.covered} 天資料）` : ''}${bad ? '｜' + bad : ''}`;
+  }
+  const m = indCache[CM_ASSETS[a.coin]], bad = indErr ? `<span class="warn">⚠ 抓取失敗（${esc(indErr)}），稍後重試</span>` : '';
+  if(!m) return bad || '等待指標資料';
+  const v = a.kind === 'mvrv' ? m.v : 1 - 1 / m.v, old = Date.now() - Date.parse(m.time) >= IND_STALE;
+  return `目前 ${a.kind.toUpperCase()} ${v.toFixed(3)}｜資料日期 ${esc(m.time.slice(0, 10))}，來源 <a href="https://coinmetrics.io/" target="_blank" rel="noopener">Coin Metrics</a>（CC BY-NC 4.0），${fmtTime(m.at)} 取得` +
+    `${old ? '｜<span class="warn">⚠ 資料太舊，暫不判斷</span>' : ''}${bad ? '｜' + bad : ''}`;
+}
+
+/* ================= 提醒清單：動作、備註、執行紀錄、編輯 ================= */
+let alertForm = null; // 清單裡開著的表單 {id, mode: 'edit'|'exec'}；開著時不重畫清單，避免打字被打斷
+const SIDE = {sell: ['🔴', '賣出'], buy: ['🟢', '買回']};
+const sideChip = s => SIDE[s] ? `<span class="side-chip ${s}">${SIDE[s][0]} ${SIDE[s][1]}</span> ` : '';
+const execsOf = a => execLog.filter(x=>x.aid === a.id);
+function execProfitText(x){
+  if(x.side !== 'sell') return '';
+  const c = x.cost || (execTaxCost(x)), g = c > 0 ? (x.twd - c) * x.qty : null;
+  return g === null ? '｜獲利無法計算（沒有買入均價）' : `｜估算獲利 NT$ ${M(fmtSigned(g, 0))}`;
+}
+function execTaxCost(x){ const p = portfolios.find(p=>p.id === x.pf); return p ? Number(p.cost[x.coin]) || 0 : 0; }
+function execText(x){
+  const px = x.cur === 'USD' ? usdText(x.usd) : `NT$ ${fmtMoney(x.twd, x.twd < 1 ? 8 : 2)}`;
+  return `${x.date} 以 ${px} ${SIDE[x.side][1]} ${M(fmtQty(x.qty))} ${coinSymbol(x.coin)}${execProfitText(x)}`;
+}
+function alertExtraHtml(a){
+  const plan = a.done ? '' : alertPlanText(a, privacyOn), data = planDataHtml(a);
+  return (data ? `<div class="al-line muted">${data}</div>` : '') + (plan ? `<div class="al-line al-plan">👉 ${esc(plan)}</div>` : '') + (a.note ? `<div class="al-line al-note">📝 ${esc(a.note)}</div>` : '') +
+    execsOf(a).map(x=>`<div class="al-line al-exec">✅ ${esc(execText(x))}${pendHtml(x)}</div>`).join('') + (alertForm && alertForm.id === a.id ? alertFormHtml(a) : '');
+}
+const pendHtml = x => x.pend ? ` <span class="muted">（持倉還沒反映，建議數量已先${x.side === 'sell' ? '扣掉' : '加上'}）</span> <button class="btn soft" data-settle="${esc(x.id)}">持倉已更新</button>` : '';
+function alertButtonsHtml(a){
+  return (a.done ? '<button class="btn soft" data-act="undo-exec">撤銷執行</button>' : '') + (a.coin && !a.done ? '<button class="btn soft" data-act="exec">已執行</button>' : '') + '<button class="btn soft" data-act="edit">編輯</button>';
+}
+const numInput = (name, v, extra = '') => `<input type="number" min="0" step="any" data-f="${name}" value="${v == null || !isFinite(v) ? '' : esc(v)}" ${extra}>`;
+function alertFormHtml(a){
+  const opt = (v, t, cur) => `<option value="${esc(v)}"${v === cur ? ' selected' : ''}>${esc(t)}</option>`;
+  const end = `<div class="alert-form"><button class="btn" data-act="form-ok">${alertForm.mode === 'edit' ? '儲存' : '確認已執行'}</button><button class="btn soft" data-act="form-cancel">取消</button></div><div class="warn al-err" role="alert"></div>`;
+  if(alertForm.mode === 'edit') return `<div class="al-form">${a.coin ? `<div class="alert-form"><label>動作 <select data-f="act">${opt('', '只提醒', a.act || '')}${opt('sell', '賣出', a.act)}${opt('buy', '買回', a.act)}</select></label>
+      <label>賣出可賣部位（或買回已賣出部位）的 ${numInput('pct', a.pct, 'max="100" style="width:80px;"')} %</label><label>或買回金額 NT$ ${numInput('amt', a.amt, 'style="width:110px;"')}</label></div>` : ''}
+    <div class="alert-form"><input type="text" class="note-input" data-f="note" maxlength="${NOTE_MAX}" value="${esc(a.note || '')}" placeholder="備註：觸發時要做什麼，例：賣出可賣部分的 10%" aria-label="備註"></div>${end}</div>`;
+  const side = a.act || (a.kind === 'coin' && a.op === 'below' && !a.tpl ? 'buy' : 'sell'), p = alertPlanOf(a), cur = a.cur === 'TWD' ? 'TWD' : 'USD';
+  const px = a.hitPx && a.hitPx.usd > 0 && a.hitPx.twd > 0 ? a.hitPx : priceOf(lastPrices, a.coin), pfs = execPfs(a.coin);
+  return `<div class="al-form"><div class="alert-form"><label>動作 <select data-f="side">${opt('sell', '賣出', side)}${opt('buy', '買回', side)}</select></label>
+      <label>價格 ${numInput('price', cleanNum(cur === 'USD' ? px.usd : px.twd, 'cost') || null)}</label><select data-f="cur" aria-label="幣別">${opt('USD', 'USD', cur)}${opt('TWD', 'TWD', cur)}</select>
+      <label>數量 ${numInput('qty', p && p.qty > 0 ? cleanNum(p.qty) : null)} ${esc(coinSymbol(a.coin))}</label><label>日期 <input type="date" data-f="date" value="${localDateStr()}" max="${localDateStr()}"></label></div>
+    <div class="alert-form">${pfs.length > 1 ? `<label>投資組合 <select data-f="pf">${pfs.map(x=>opt(x.id, x.name, pfs[0].id)).join('')}</select></label>` : ''}
+      <label>持有數量 <select data-f="pend"><option value="1">還沒更新（之後會記交易、匯入或同步）</option><option value="">已經是成交後的數量</option></select></label></div>
+    <div class="muted" style="font-size:13px;">預帶觸發當時的價格與建議數量，請改成實際成交的數字。這裡只留紀錄、用來重算後續階梯和估算獲利，不會新增交易或修改持倉；USD 用目前匯率換算台幣。</div>${end}</div>`;
+}
+const execPfs = id => { const h = portfolios.filter(p=>Number(p.holding[id]) > 0), c = portfolios.filter(p=>p.cryptos.includes(id)); return h.length ? h : c.length ? c : portfolios.slice(0, 1); };
+function readAlertForm(){
+  const o = {}; document.querySelectorAll('#alert-list .al-form [data-f]').forEach(i=>{ o[i.dataset.f] = i.value; }); return o;
+}
+// 動作欄位 → {act, pct, amt}；格式不對回傳 {err}
+function readPlan(act, pct, amt){
+  const out = {}, has = v => v !== '' && v != null;
+  if(!['sell', 'buy'].includes(act)) return out;
+  out.act = act;
+  if(has(pct)){ pct = Number(pct); if(!(pct > 0 && pct <= 100)) return {err: '百分比請輸入大於 0、最多 100 的數字（可空白）。'}; out.pct = pct; }
+  if(act === 'buy' && has(amt)){ amt = Number(amt); if(!(amt > 0)) return {err: '買回金額請輸入大於 0 的數字（可空白）。'}; if(out.pct) return {err: '買回百分比和金額請擇一填寫。'}; out.amt = amt; }
+  return out;
+}
+function setAlertPlan(a, plan, note){
+  for(const k of ['act', 'pct', 'amt', 'note']) delete a[k];
+  Object.assign(a, plan);
+  note = normalizeNote(note);
+  if(note) a.note = note;
+}
+// 標記已執行；回傳錯誤訊息或 ''
+function recordExec(a, f){
+  settleExecs();
+  const price = Number(f.price), qty = Number(f.qty), rate = twdPerUsd(a.coin), side = f.side === 'buy' ? 'buy' : 'sell', today = localDateStr();
+  if(!(price > 0)) return '請輸入實際成交價格。';
+  if(!(qty > 0)) return '請輸入實際成交數量。';
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(f.date) || f.date > today) return '請選擇今天或更早的日期。';
+  const c = planCtx(a.coin);
+  if(side === 'sell' && f.pend && qty > (c.hold - c.floor) * (1 + 1e-9) && !confirm(qty > c.hold * (1 + 1e-9) ? '賣出數量超過目前持有的數量，確定要記錄嗎？' : '賣出數量超過可賣部位，會動到底倉，確定要記錄嗎？')) return '已取消，沒有記錄。';
+  const p = portfolios.find(x=>x.id === f.pf) || execPfs(a.coin)[0];
+  const x = normalizeExec({id: newPfId(), aid: a.id, coin: a.coin, side, qty, twd: f.cur === 'USD' ? price * rate : price, usd: f.cur === 'USD' ? price : price / rate, cur: f.cur, date: f.date, at: Date.now(),
+    cost: side === 'sell' ? Number(p.cost[a.coin]) || null : null, pf: p.id, region: p.region, desc: alertDesc(a, a.tpl === 'cost'), pend: !!f.pend, base: totalQty(a.coin)});
+  if(!x) return '資料不正確，請檢查數字。';
+  execLog.push(x);
+  saveExecs();
+  a.active = false; a.done = Date.now(); delete a.off;
+  savePriceAlerts();
+  if(side === 'sell') checkExecTax();
+  return '';
+}
+// 刪除一筆執行紀錄；對應的提醒回到「已暫停」，要自己按重新啟用（off：在那之前 Worker 也不檢查）
+function deleteExec(id){
+  const x = execLog.find(e=>e.id === id);
+  if(!x) return;
+  execLog = execLog.filter(e=>e !== x);
+  saveExecs();
+  const a = priceAlerts.find(p=>p.id === x.aid);
+  if(a && a.done && !execsOf(a).length){ delete a.done; a.active = false; a.off = true; savePriceAlerts(); }
+}
+function onAlertPlanClick(act, a){
+  if(act === 'edit' || act === 'exec'){ alertForm = {id: a.id, mode: act}; renderAlerts(true); const i = document.querySelector(`#alert-list .al-form [data-f="${act === 'edit' ? 'note' : 'price'}"]`); if(i) i.focus(); return; }
+  if(act === 'form-cancel') alertForm = null;
+  else if(act === 'undo-exec'){
+    if(!confirm('撤銷這個提醒的執行紀錄？提醒會維持暫停，需要時再按「重新啟用」。')) return;
+    const l = execsOf(a);
+    l.forEach(x=>deleteExec(x.id));
+    if(!l.length){ delete a.done; a.off = true; savePriceAlerts(); }
+  }else if(act === 'form-ok'){
+    const f = readAlertForm();
+    let err = '';
+    if(alertForm.mode === 'exec') err = recordExec(a, f);
+    else { const plan = readPlan(f.act, f.pct, f.amt); if(plan.err) err = plan.err; else { setAlertPlan(a, plan, f.note); savePriceAlerts(); } }
+    if(err){ document.querySelector('#alert-list .al-err').textContent = err; return; }
+    alertForm = null;
+  }
+  renderAlerts(true);
+}
+
+/* ================= 新增提醒的動作與備註欄位 ================= */
+const alertFormCoin = () => { const t = $('alert-target').value; return t.startsWith('__') ? null : t; };
+function readNewPlan(){ return alertFormCoin() ? readPlan($('alert-act').value, $('alert-pct').value, $('alert-amt').value) : {}; }
+function clearNewPlan(){ for(const id of ['alert-note', 'alert-pct', 'alert-amt', 'alert-below']) $(id).value = ''; $('alert-act').value = ''; updatePlanFormUI(); }
+function updatePlanFormUI(){
+  const coin = alertFormCoin(), act = coin ? $('alert-act').value : '', s = act === 'buy' ? soldStats(execLog, coin) : null;
+  $('alert-act-row').hidden = !coin;
+  $('alert-pct-row').hidden = !act;
+  $('alert-pct-label').textContent = act === 'buy' ? '買回已賣出部位的' : '賣出可賣部位的';
+  $('alert-amt-row').hidden = act !== 'buy';
+  $('alert-days-row').hidden = !coin || $('alert-cur').value !== 'TRAIL';
+  $('alert-below-row').hidden = !(s && s.avgUsd > 0 && ['USD', 'TWD'].includes($('alert-cur').value));
+  if(s && s.avgUsd > 0) $('alert-below-avg').textContent = $('alert-cur').value === 'USD' ? usdText(s.avgUsd) : `NT$ ${fmtMoney(s.avgTwd)}`;
+  const plan = readNewPlan();
+  $('alert-plan-preview').textContent = plan.err ? '⚠ ' + plan.err : plan.act && coin ? planText(alertPlan(Object.assign({coin}, plan), planCtx(coin)), coinSymbol(coin), fmtTime(Date.now()), privacyOn) : '';
+}
+function onAlertAct(){ if($('alert-act').value === 'buy' && $('alert-op').dataset.mode !== 'pct') $('alert-op').value = 'below'; updatePlanFormUI(); }
+// 「賣出均價下方 N%」換算成門檻價格
+function onAlertBelow(){
+  const v = parseFloat($('alert-below').value), s = soldStats(execLog, alertFormCoin()), avg = $('alert-cur').value === 'USD' ? s.avgUsd : s.avgTwd;
+  if(v >= 0 && v < 100 && avg > 0){ $('alert-value').value = cleanNum(avg * (1 - v / 100), 'cost'); $('alert-op').value = 'below'; }
+}
+
+/* ================= 底倉設定、執行紀錄 ================= */
+function renderFloors(){
+  const sel = $('floor-coin'), prev = sel.value, ids = [...new Set([...allCoinIds(), ...Object.keys(floors)])];
+  setHtml(sel, ids.map(id=>`<option value="${esc(id)}">${esc(coinSymbol(id))}</option>`).join(''));
+  if(ids.includes(prev)) sel.value = prev;
+  setHtml($('floor-list'), Object.entries(floors).map(([id, f])=>{
+    const s = esc(coinSymbol(id)), h = effHold(id), left = Math.max(0, +(h - f.qty).toPrecision(12));
+    return `<div class="alert-item"><div><b>${s}</b> 底倉 ${M(fmtQty(f.qty))}${f.mode === 'pct' ? `<span class="muted">（${fmtTime(f.at)} 設定：當時持倉 ${M(fmtQty(f.base))} 的 ${f.pct}%，固定不變）</span>` : ''}<br>
+      <span class="${left > 0 ? 'muted' : 'warn'}" style="font-size:13px;">目前持倉 ${M(fmtQty(h))}，${left > 0 ? `可賣 ${M(fmtQty(left))}` : '已達底倉，不再賣出'}</span></div>
+      <div class="actions"><button class="btn danger" data-floor-del="${esc(id)}">刪除</button></div></div>`; }).join('') || '<div class="muted" style="font-size:13px;">還沒有設定底倉：全部持倉都算可賣部位。</div>');
+}
+function saveFloorForm(){
+  const id = $('floor-coin').value, mode = $('floor-mode').value, v = parseFloat($('floor-value').value), st = $('floor-status');
+  if(!id) return;
+  settleExecs();
+  if(mode === 'pct' && !(effHold(id) > 0)){ st.textContent = '⚠ 這個幣目前沒有持倉，不能用比例設定，請改用固定數量。'; return; }
+  const f = makeFloor(mode, v, effHold(id), Date.now());
+  if(!f){ st.textContent = mode === 'pct' ? '⚠ 請輸入大於 0、最多 100 的百分比。' : '⚠ 請輸入大於 0 的數量。'; return; }
+  floors[id] = f;
+  saveFloors();
+  $('floor-value').value = '';
+  st.textContent = `已設定 ${coinSymbol(id)} 底倉 ${M(fmtQty(f.qty))}。`;
+  renderAlerts();
+}
+function renderExecs(){
+  const t = execTax(), box = $('exec-summary'), txt = execTaxText(t, privacyOn);
+  setHtml(box, !execLog.length ? '<div class="muted" style="font-size:13px;">還沒有執行紀錄。提醒觸發後，在上面的清單按「已執行」。</div>' :
+    `<div>${t.year} 年已實現獲利（估算）：<b class="${signCls(t.total)}">NT$ ${M(fmtSigned(t.total, 0))}</b>${t.domestic ? `<span class="muted">（境外 ${M(fmtSigned(t.overseas, 0))}、境內 ${M(fmtSigned(t.domestic, 0))}）</span>` : ''}<span class="muted">，${t.n} 筆賣出</span>` +
+    `${t.unknown ? `<br><span class="warn">⚠ 其中 ${t.unknown} 筆沒有買入均價，無法計算，沒有算進去</span>` : ''}</div>${txt ? `<div class="warn">⚠ ${esc(txt)}</div>` : ''}
+    <div class="muted" style="font-size:13px;">只計入這裡的執行紀錄（價格 × 數量 − 記錄當時的買入均價，不含手續費），僅供參考，不是正式報稅數字；完整的交易請看「交易紀錄」分頁的報稅輔助。</div>`);
+  setHtml($('exec-list'), [...execLog].sort((a, b)=>a.date < b.date ? 1 : a.date > b.date ? -1 : b.at - a.at).map(x=>`<div class="alert-item"><div>${sideChip(x.side)}${esc(execText(x))}${pendHtml(x)}<br><span class="muted" style="font-size:13px;">${esc(x.desc)}</span></div>
+    <div class="actions"><button class="btn danger" data-exec-del="${esc(x.id)}">刪除</button></div></div>`).join(''));
+}
+function renderPlanBoxes(){ renderFloors(); renderExecs(); updatePlanFormUI(); }
+
+/* ================= 初始化（initApp 呼叫） ================= */
+function initPlan(){
+  $('alert-act').addEventListener('change', onAlertAct);
+  ['alert-pct', 'alert-amt'].forEach(id=>$(id).addEventListener('input', updatePlanFormUI));
+  $('alert-below').addEventListener('input', onAlertBelow);
+  $('floor-list').addEventListener('click', e=>{
+    const id = e.target.dataset.floorDel;
+    if(!id || !confirm(`刪除 ${coinSymbol(id)} 的底倉設定？之後全部持倉都算可賣部位。`)) return;
+    delete floors[id]; saveFloors(); $('floor-status').textContent = `已刪除 ${coinSymbol(id)} 的底倉設定。`; renderAlerts();
+  });
+  $('pane-alerts').addEventListener('click', e=>{
+    const s = e.target.dataset.settle, d = e.target.dataset.execDel;
+    if(s){ const x = execLog.find(y=>y.id === s); if(x){ delete x.pend; delete x.base; execLog.filter(y=>y.coin === x.coin && y.pend).forEach(y=>{ y.base = totalQty(x.coin); }); saveExecs(); renderAlerts(); } }
+    if(d && confirm('刪除這筆執行紀錄？對應的提醒會回到暫停狀態。')){ deleteExec(d); renderAlerts(); }
+  });
+  renderAlerts();
+}

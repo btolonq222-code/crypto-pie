@@ -813,6 +813,7 @@ async function doFetchPrices(){
   renderFxStatus();
   renderAll(lastPrices, complete);
   checkAlerts(fresh, complete);
+  ensurePlanData().then(got=>{ if(got) checkAlerts(fresh, complete); }).catch(e=>console.warn('提醒資料', e)); // 回落的最高價與指標：另外抓，到了再檢查一次
   checkDcaDue();
   autoAnalysis(); // 分析分頁開著、又還沒算過（或持倉變了）才會計算
   resetCountdown();
@@ -1454,7 +1455,7 @@ function renderHistoryChartAndStats(){
 
 /* ================= 價格提醒 ================= */
 let priceAlerts = loadJSON('price_alerts', []);
-if(!Array.isArray(priceAlerts)) priceAlerts = [];
+priceAlerts = Array.isArray(priceAlerts) ? priceAlerts.map(normalizeAlert).filter(Boolean) : [];
 function savePriceAlerts(){ saveJSON('price_alerts', priceAlerts); markLocalChange(); }
 
 function renderAlertForm(){
@@ -1474,7 +1475,7 @@ function updateAlertFormUI(){
   const drift = $('alert-target').value.startsWith('__drift:'), isTotal = $('alert-target').value === '__total';
   // 「未實現損益 %」只給總資產、「占總資產 %」只給單一幣種
   const curSel = $('alert-cur');
-  for(const o of curSel.options){ o.hidden = o.value === 'PNL' ? !isTotal : o.value === 'SHARE' ? isTotal : false; o.disabled = o.hidden; }
+  for(const o of curSel.options){ o.hidden = o.value === 'PNL' ? !isTotal : o.value === 'SHARE' || o.value === 'TRAIL' ? isTotal : o.value === 'MVRV' || o.value === 'NUPL' ? !CM_ASSETS[$('alert-target').value] : false; o.disabled = o.hidden; }
   if(curSel.selectedOptions[0] && curSel.selectedOptions[0].hidden) curSel.value = alertCurPref();
   if(curSel.value === 'USD' || curSel.value === 'TWD') localStorage.setItem('alert_cur', curSel.value); // 記住上次用的幣別
   const pct = !drift && curSel.value === 'PCT';
@@ -1486,9 +1487,10 @@ function updateAlertFormUI(){
     op.dataset.mode = want;
     if([...op.options].some(o=>o.value === prev)) op.value = prev;
   }
-  op.hidden = drift;
+  op.hidden = drift || curSel.value === 'TRAIL';
   $('alert-cur').hidden = drift;
-  $('alert-value').placeholder = drift ? '偏離 %（例如 5）' : pct ? '% （例如 10）' : curSel.value === 'PNL' ? '%（虧損填負數，例如 -20）' : curSel.value === 'SHARE' ? '%（例如 40）' : '數值';
+  $('alert-value').placeholder = drift ? '偏離 %（例如 5）' : pct ? '% （例如 10）' : curSel.value === 'PNL' ? '%（虧損填負數，例如 -20）' : curSel.value === 'SHARE' ? '%（例如 40）' : curSel.value === 'TRAIL' ? '回落 %（例如 15）' : curSel.value === 'MVRV' ? '例如 3.5' : curSel.value === 'NUPL' ? '例如 0.75' : '數值';
+  updatePlanFormUI();
 }
 // 所有投資組合合計的 24 小時漲跌 %：需要每個持有幣種都有最新價格與 24h 漲跌
 function totalChg24(fresh){
@@ -1520,8 +1522,9 @@ function portfolioDrift(pfId, fresh){
   return best;
 }
 // mask：隱私模式下隱藏「總資產」提醒的金額（幣價提醒不算隱私）
-const alertTitle = a => ({drift: '配置提醒', share: '配置提醒', stable: '配置提醒', chg: '漲跌提醒', pnl: '損益提醒'})[a.kind] || '價格提醒';
+const alertTitle = a => ({trail: '回落提醒', mvrv: '指標提醒', nupl: '指標提醒', drift: '配置提醒', share: '配置提醒', stable: '配置提醒', chg: '漲跌提醒', pnl: '損益提醒'})[a.kind] || '價格提醒';
 function alertDesc(a, mask = false){
+  if(isPlanKind(a.kind)) return planKindDesc(a);
   if(a.kind === 'pnl') return `總資產未實現損益 ${a.op === 'above' ? '≥' : '≤'} ${a.value}%`;
   if(a.kind === 'stable') return `穩定幣占總資產 ${a.op === 'above' ? '≥' : '≤'} ${a.value}%`;
   if(a.tpl === 'cost') return `${getCoinDisplayName(a.coin)} 價格${a.buf > 0 ? `低於買入均價 ${a.buf}%` : '跌破買入均價'}（≤ NT$ ${mask ? MASK : fmtMoney(a.value, a.value < 1 ? 8 : 2)}）`;
@@ -1539,76 +1542,69 @@ function alertDesc(a, mask = false){
 }
 let alertSeen = {}; // 提醒 id → 最近一次檢查 {at, cur}（只放記憶體）
 function alertCurText(a, v){
-  return a.kind === 'chg' || a.kind === 'pnl' ? fmtPct(v) : a.kind === 'drift' || a.kind === 'share' || a.kind === 'stable' ? v.toFixed(2) + '%'
+  return a.kind === 'trail' ? `回落 ${v.toFixed(2)}%` : isPlanKind(a.kind) ? v.toFixed(3) : a.kind === 'chg' || a.kind === 'pnl' ? fmtPct(v) : a.kind === 'drift' || a.kind === 'share' || a.kind === 'stable' ? v.toFixed(2) + '%'
     : `${a.cur === 'USD' ? 'US$' : 'NT$'} ${privacyOn && a.kind === 'total' ? MASK : fmtMoney(v, v < 1 ? 8 : 2)}`;
 }
-function renderAlerts(){
+// 清單裡的編輯／執行表單開著時不重畫清單（force 除外），免得打到一半被刷新蓋掉
+function renderAlerts(force = false){
+  settleExecs();
   renderTabBadges();
   const el = $('alert-list');
   renderSyncOverview();
+  renderPlanBoxes();
+  if(alertForm && !priceAlerts.some(a=>a.id === alertForm.id)) alertForm = null;
+  if(alertForm && !force) return;
   if(!priceAlerts.length){ setHtml(el, ''); return; }
   setHtml(el, '<div style="margin-top:8px;"></div>' + priceAlerts.map(a=>`
-    <div class="alert-item" data-id="${esc(a.id)}">
-      <div>${esc(alertDesc(a, privacyOn))}<br>
-        <span class="${a.active ? 'muted' : 'warn'}" style="font-size:13px;">${a.active ? `監控中${alertSeen[a.id] ? `｜上次檢查 ${fmtTime(alertSeen[a.id].at)}，當時 ${alertCurText(a, alertSeen[a.id].cur)}` : ''}` :
-          `已於 ${fmtTime(a.triggeredAt)} 觸發${a.kind === 'chg' && a.hitValue !== undefined ? `（當時 ${fmtPct(a.hitValue)}，觸發 24 小時後自動重新啟用）` : a.kind === 'drift' && a.hitValue ? `（當時 ${esc(coinSymbol(a.hitCoin || ''))} 偏離 ${a.hitValue.toFixed(2)}%）` : (a.kind === 'pnl' || a.kind === 'share' || a.kind === 'stable') && typeof a.hitValue === 'number' ? `（當時 ${a.kind === 'pnl' ? fmtPct(a.hitValue) : a.hitValue.toFixed(2) + '%'}）` : a.hitValue ? `（當時 ${privacyOn && a.kind === 'total' ? MASK : fmtMoney(a.hitValue, 8)}）` : ''}`}</span></div>
+    <div class="alert-item${a.done ? ' al-done' : ''}" data-id="${esc(a.id)}">
+      <div class="al-main">${sideChip(a.act)}${esc(alertDesc(a, privacyOn))}<br>
+        <span class="${a.active || a.done ? 'muted' : 'warn'}" style="font-size:13px;">${a.done ? '已執行，不再提醒' : !a.active && !a.triggeredAt ? '已暫停' : a.active ? `監控中${alertSeen[a.id] ? `｜上次檢查 ${fmtTime(alertSeen[a.id].at)}，當時 ${alertCurText(a, alertSeen[a.id].cur)}` : ''}` :
+          `已於 ${fmtTime(a.triggeredAt)} 觸發${isPlanKind(a.kind) && typeof a.hitValue === 'number' ? `（${esc(planKindDetail(a, a.hitValue))}）` : a.kind === 'chg' && a.hitValue !== undefined ? `（當時 ${fmtPct(a.hitValue)}，觸發 24 小時後自動重新啟用）` : a.kind === 'drift' && a.hitValue ? `（當時 ${esc(coinSymbol(a.hitCoin || ''))} 偏離 ${a.hitValue.toFixed(2)}%）` : (a.kind === 'pnl' || a.kind === 'share' || a.kind === 'stable') && typeof a.hitValue === 'number' ? `（當時 ${a.kind === 'pnl' ? fmtPct(a.hitValue) : a.hitValue.toFixed(2) + '%'}）` : a.hitValue ? `（當時 ${privacyOn && a.kind === 'total' ? MASK : fmtMoney(a.hitValue, 8)}）` : ''}`}</span>${alertExtraHtml(a)}</div>
       <div class="actions">
-        ${a.active ? '' : '<button class="btn soft" data-act="reset">重新啟用</button>'}
+        ${alertButtonsHtml(a)}${a.active || a.done ? '' : '<button class="btn soft" data-act="reset">重新啟用</button>'}
         <button class="btn danger" data-act="del">刪除</button>
       </div>
     </div>`).join(''));
 }
 function addPriceAlert(){
-  const target = $('alert-target').value;
-  const value = parseFloat($('alert-value').value);
+  const target = $('alert-target').value, value = parseFloat($('alert-value').value), cur = $('alert-cur').value, coin = target.startsWith('__') ? null : target;
+  const plan = readNewPlan();
+  let a, after = '';
   if(target.startsWith('__drift:')){
     if(!(value > 0 && value < 100)){ alert('請輸入 0 到 100 之間的偏離百分比，例如 5'); return; }
-    const pfId = target.slice('__drift:'.length);
-    priceAlerts.push({id: Date.now().toString(36) + Math.random().toString(36).slice(2,5), kind:'drift', pf: pfId, coin:null,
-                      op:'above', cur:'%', value, active:true, triggeredAt:null});
-    savePriceAlerts();
-    $('alert-value').value = '';
-    renderAlerts();
-    const pf = portfolios.find(x=>x.id === pfId);
-    const sum = pf ? Object.values(pf.target).reduce((t, v)=>t + Number(v || 0), 0) : 0;
-    if(Math.abs(sum - 100) > 0.01) alert('這個投資組合的「目標 %」合計還不是 100%，填好後才會開始檢查。');
-    if('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
-    return;
-  }
-  if(!(value > 0)){ alert('請輸入大於 0 的數值'); return; }
-  if($('alert-cur').value === 'PCT'){
-    if(!(value < 1000)){ alert('請輸入合理的漲跌百分比，例如 10'); return; }
-    priceAlerts.push({id: Date.now().toString(36) + Math.random().toString(36).slice(2,5), kind:'chg',
-                      coin: target === '__total' ? null : target, op: $('alert-op').value, cur:'%', value, active:true, triggeredAt:null});
-    savePriceAlerts();
-    $('alert-value').value = '';
-    renderAlerts();
-    if('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
-    return;
-  }
-  if($('alert-cur').value === 'PNL' || $('alert-cur').value === 'SHARE'){
-    const pnl = $('alert-cur').value === 'PNL';
+    a = {kind: 'drift', pf: target.slice('__drift:'.length), coin: null, op: 'above', cur: '%', value};
+    const pf = portfolios.find(x=>x.id === a.pf), sum = pf ? Object.values(pf.target).reduce((t, v)=>t + Number(v || 0), 0) : 0;
+    if(Math.abs(sum - 100) > 0.01) after = '這個投資組合的「目標 %」合計還不是 100%，填好後才會開始檢查。';
+  }else if(cur === 'PCT'){
+    if(!(value > 0 && value < 1000)){ alert('請輸入合理的漲跌百分比，例如 10'); return; }
+    a = {kind: 'chg', coin, op: $('alert-op').value, cur: '%', value};
+  }else if(cur === 'PNL' || cur === 'SHARE'){
+    const pnl = cur === 'PNL';
     if(!isFinite(value) || (!pnl && !(value > 0 && value < 100)) || (pnl && !(value > -100))){ alert(pnl ? '請輸入百分比，例如 50 或 -20' : '請輸入 0 到 100 之間的百分比，例如 40'); return; }
-    priceAlerts.push({id: Date.now().toString(36) + Math.random().toString(36).slice(2,5), kind: pnl ? 'pnl' : 'share',
-                      coin: pnl ? null : target, op: $('alert-op').value, cur: '%', value, active: true, triggeredAt: null});
-    savePriceAlerts();
-    $('alert-value').value = '';
-    renderAlerts();
-    if(pnl && !computeTotalsAll(lastPrices).costComplete) alert('有持倉還沒填買入均價（或沒有交易紀錄），要全部都有成本才會檢查未實現損益。');
-    if('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
-    return;
+    a = {kind: pnl ? 'pnl' : 'share', coin: pnl ? null : coin, op: $('alert-op').value, cur: '%', value};
+    if(pnl && !computeTotalsAll(lastPrices).costComplete) after = '有持倉還沒填買入均價（或沒有交易紀錄），要全部都有成本才會檢查未實現損益。';
+  }else if(cur === 'TRAIL'){
+    const days = parseInt($('alert-days').value, 10);
+    if(!(value > 0 && value < 100)){ alert('請輸入 0 到 100 之間的回落百分比，例如 15'); return; }
+    if(!(days >= 1 && days <= TRAIL_DAYS_MAX)){ alert(`回看天數請輸入 1 到 ${TRAIL_DAYS_MAX}`); return; }
+    a = {kind: 'trail', coin, op: 'above', cur: '%', value, days};
+  }else if(cur === 'MVRV' || cur === 'NUPL'){
+    if(!isFinite(value) || (cur === 'MVRV' ? !(value > 0 && value < 100) : !(value > -20 && value < 1))){ alert(cur === 'MVRV' ? '請輸入大於 0 的 MVRV，例如 3.5' : '請輸入小於 1 的 NUPL，例如 0.75（可以是負數）'); return; }
+    a = {kind: cur.toLowerCase(), coin, op: $('alert-op').value, cur: '', value};
+  }else{
+    if(!(value > 0)){ alert('請輸入大於 0 的數值'); return; }
+    a = {kind: coin ? 'coin' : 'total', coin, op: $('alert-op').value, cur, value};
   }
-  if(!(value > 0)){ alert('請輸入大於 0 的數值'); return; }
-  priceAlerts.push({
-    id: Date.now().toString(36) + Math.random().toString(36).slice(2,5),
-    kind: target === '__total' ? 'total' : 'coin',
-    coin: target === '__total' ? null : target,
-    op: $('alert-op').value, cur: $('alert-cur').value, value,
-    active: true, triggeredAt: null
-  });
+  if(plan.err){ alert(plan.err); return; }
+  a = Object.assign({id: Date.now().toString(36) + Math.random().toString(36).slice(2,5)}, a, {active: true, triggeredAt: null});
+  setAlertPlan(a, plan, $('alert-note').value);
+  priceAlerts.push(a);
   savePriceAlerts();
   $('alert-value').value = '';
+  clearNewPlan();
   renderAlerts();
+  if(isPlanKind(a.kind)) ensurePlanData();
+  if(after) alert(after);
   if('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
 }
 function checkAlerts(fresh, totalComplete){
@@ -1617,9 +1613,21 @@ function checkAlerts(fresh, totalComplete){
   if(priceAlerts.length) saveJSON('alert_checked', now);
   let changed = false;
   for(const a of priceAlerts){
-    if(!a.active && a.kind === 'chg' && a.triggeredAt && Date.now() - a.triggeredAt >= CHG_REARM){ a.active = true; changed = true; }
+    if(a.done) continue; // 已執行的階梯不再檢查
+    if(!a.active && a.kind === 'chg' && a.triggeredAt && Date.now() - a.triggeredAt >= CHG_REARM){ a.active = true; delete a.off; changed = true; }
     if(!a.active) continue;
     let cur, hitCoin = null;
+    if(isPlanKind(a.kind)){
+      const s = planKindState(a, fresh);
+      if(!s) continue;
+      seen(a, s.cur);
+      if(s.hit){
+        a.active = false; a.triggeredAt = Date.now(); a.hitValue = s.cur; Object.assign(a, s.more);
+        changed = true;
+        notifyAlert(a, s.cur);
+      }
+      continue;
+    }
     if(a.kind === 'chg'){
       const c = a.coin ? (fresh[a.coin] && fresh[a.coin].chg24 !== null && fresh[a.coin].chg24 !== undefined ? Number(fresh[a.coin].chg24) : null)
                        : (totalComplete ? totalChg24(fresh) : null);
@@ -1671,23 +1679,23 @@ function checkAlerts(fresh, totalComplete){
   renderAlerts(); // 更新「上次檢查」
 }
 function notifyAlert(a, cur, src = '網頁', ts){
-  const full = a.kind === 'chg' || a.kind === 'pnl' ? `${alertDesc(a)}（目前 ${fmtPct(cur)}）` : a.kind === 'share' || a.kind === 'stable' ? `${alertDesc(a)}（目前 ${cur.toFixed(2)}%）` : a.kind === 'drift'
+  if(src === '網頁' && a.coin && lastPrices[a.coin]) a.hitPx = {usd: Number(lastPrices[a.coin].usd), twd: Number(lastPrices[a.coin].twd)}; // 標記「已執行」時預帶
+  const head = isPlanKind(a.kind) ? `${alertDesc(a)}（${planKindDetail(a, cur)}）` : a.kind === 'chg' || a.kind === 'pnl' ? `${alertDesc(a)}（目前 ${fmtPct(cur)}）` : a.kind === 'share' || a.kind === 'stable' ? `${alertDesc(a)}（目前 ${cur.toFixed(2)}%）` : a.kind === 'drift'
     ? `${alertDesc(a)}（目前 ${coinSymbol(a.hitCoin)} 偏離 ${cur.toFixed(2)}%，可以看「目標配置與再平衡建議」）`
     : `${alertDesc(a)}（目前 ${a.cur === 'USD' ? 'US$' : 'NT$'} ${fmtMoney(cur, cur < 1 ? 8 : 2)}）`;
-  const secret = alertSecret(a), safe = secret ? alertDesc(a, true) : full; // 會透露總資產或均價的提醒，隱藏金額時只說條件
+  // 動作、備註、稅務提醒各一行；隱藏金額時數量與累計金額換成 ****
+  const tax = a.act === 'sell' ? execTax() : null;
+  const tail = hide => [a.act && a.coin ? '👉 ' + alertPlanText(a, hide) : '', a.note ? '📝 ' + a.note : '', tax && tax.level ? '⚠ ' + execTaxText(tax, hide) : ''].filter(Boolean).map(x=>'\n' + x).join('');
+  const side = SIDE[a.act] ? `${SIDE[a.act].join('')}｜` : '';
+  const secret = alertSecret(a), full = head + tail(false), safe = (secret ? alertDesc(a, true) : head) + tail(true); // 會透露總資產或均價的提醒，隱藏金額時只說條件
   const msg = privacyOn ? safe : full;
   if('Notification' in window && Notification.permission === 'granted'){
-    try{ new Notification(alertTitle(a), {body: msg}); }catch(e){}
+    try{ new Notification(side + alertTitle(a), {body: msg}); }catch(e){}
   }
-  const item = document.createElement('div');
-  item.className = 'banner-item';
-  item.innerHTML = `<span style="flex:1;"></span><button class="btn soft">知道了</button>`;
-  item.querySelector('span').textContent = '🔔 ' + msg;
-  item.querySelector('button').onclick = ()=>item.remove();
-  $('alert-banner').appendChild(item);
-  logEvent('alert', full, {mask: secret ? safe : '', src, ts});
+  addBanner('🔔 ' + side + msg);
+  logEvent('alert', side + full, {mask: side + safe, src, ts});
   // 舊版 Worker 不認得「穩定幣占比」、也不會隱藏金額，改由網頁自己推播
-  if(src === '網頁') pushRemote(alertTitle(a) + '：' + (pushMasked() ? safe : full), (a.kind === 'stable' && !(workerCfg.v >= 2)) || (secret && workerOldMask()));
+  if(src === '網頁') pushRemote(side + alertTitle(a) + '：' + (pushMasked() ? safe : full), (a.kind === 'stable' && !(workerCfg.v >= 2)) || (isPlanKind(a.kind) && !(workerCfg.v >= 4)) || (secret && workerOldMask()));
 }
 
 /* ================= 交易紀錄 UI ================= */
@@ -2494,7 +2502,7 @@ function onSnapClick(e){
 // API 金鑰、推播 token 不放進備份（也就不會上傳到雲端）
 function buildBackup(){
   return { version: 3, portfolios, active_portfolio: activePf, asset_history: getHistory(), price_alerts: priceAlerts,
-           dca_plans: dcaPlans, flow_events: flowEvents, scenarios, wallets: acctReady() ? wallets : (loadJSON('wallets', []) || []), settings: {cost_method: costMethod, reward_basis: rewardBasis, rebal: rebalCfg, coin_cats: coinCats} };
+           floors, exec_log: execLog, dca_plans: dcaPlans, flow_events: flowEvents, scenarios, wallets: acctReady() ? wallets : (loadJSON('wallets', []) || []), settings: {cost_method: costMethod, reward_basis: rewardBasis, rebal: rebalCfg, coin_cats: coinCats} };
 }
 function downloadBackup(filename){
   downloadBlob(filename, new Blob([JSON.stringify(buildBackup(), null, 2)], {type:'application/json'}));
@@ -2534,7 +2542,8 @@ function applyBackupData(data, {mergeHistory = false, snapReason = '套用備份
   if(Array.isArray(data.scenarios)){ scenarios = normalizeScenarios(data.scenarios); saveJSON('scenarios', scenarios); renderScenarios(); }
   if(data.settings && data.settings.rebal){ rebalCfg = normalizeRebal(data.settings.rebal); saveJSON('rebal_cfg', rebalCfg); fillRebalForm(); }
   if(data.settings && data.settings.coin_cats && typeof data.settings.coin_cats === 'object'){ coinCats = data.settings.coin_cats; saveJSON('coin_cats', coinCats); }
-  if(Array.isArray(data.price_alerts)){ priceAlerts = data.price_alerts; saveJSON('price_alerts', priceAlerts); }
+  if(Array.isArray(data.price_alerts)){ priceAlerts = data.price_alerts.map(normalizeAlert).filter(Boolean); saveJSON('price_alerts', priceAlerts); }
+  applyPlanBackup(data);
   if(Array.isArray(data.dca_plans)){ dcaPlans = data.dca_plans.map(normalizeDcaPlan).filter(Boolean); saveJSON('dca_plans', dcaPlans); }
   if(Array.isArray(data.wallets)){
     if(acctReady()){ wallets = data.wallets.map(normalizeWallet).filter(Boolean); saveJSON('wallets', wallets); renderAccounts(); }
@@ -2779,7 +2788,7 @@ function startTicker(){
   tickTimer = setInterval(()=>{
     if(!autoupdateEnable) return;
     if(document.hidden){
-      if(priceAlerts.some(a=>a.active || a.kind === 'chg') && Date.now() - lastFetchAt >= BG_INTERVAL) autoTick();
+      if(priceAlerts.some(a=>!a.done && (a.active || a.kind === 'chg')) && Date.now() - lastFetchAt >= BG_INTERVAL) autoTick();
       return;
     }
     autoupdateCountdown -= 1;
@@ -2955,7 +2964,7 @@ function setTab(t, scroll = false){
 function renderTabBadges(){
   const b = document.querySelector('#main-tabs [data-tab="alerts"]');
   if(!b) return;
-  const hit = priceAlerts.some(a=>!a.active && a.triggeredAt && a.kind !== 'chg');
+  const hit = priceAlerts.some(a=>!a.active && !a.done && a.triggeredAt && a.kind !== 'chg');
   b.innerHTML = '提醒' + (hit ? '<span class="tab-badge" title="有已觸發的提醒" aria-hidden="true"></span><span class="sr-only">（有已觸發的提醒）</span>' : '');
 }
 // 分頁的鍵盤操作：左右方向鍵、Home、End
@@ -2998,6 +3007,7 @@ function initApp(){
   renderWorkerForm();
   initOverview();
   initInsight();
+  initPlan();
   initAnalysis();
   initKline();
   if(workerOn()) setTimeout(workerTick, 3000);
@@ -3139,8 +3149,9 @@ function initApp(){
     const id = b.closest('.alert-item').dataset.id;
     const a = priceAlerts.find(x=>x.id === id);
     if(!a) return;
-    if(b.dataset.act === 'del') priceAlerts = priceAlerts.filter(x=>x !== a);
-    else { a.active = true; a.triggeredAt = null; a.hitValue = null; a.armedAt = Date.now(); } // armedAt：Worker 依此判斷重新啟用
+    if(b.dataset.act === 'del'){ priceAlerts = priceAlerts.filter(x=>x !== a); if(alertForm && alertForm.id === id) alertForm = null; }
+    else if(b.dataset.act !== 'reset'){ onAlertPlanClick(b.dataset.act, a); return; }
+    else { delete a.off; a.active = true; a.triggeredAt = null; a.hitValue = null; a.armedAt = Date.now(); } // armedAt：Worker 依此判斷重新啟用
     savePriceAlerts();
     renderAlerts();
   });

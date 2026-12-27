@@ -176,7 +176,7 @@ runSuite(async ({ORIGIN, ONLINE, send, ev, navigate, waitFor, check, assert, eqv
     await ev(`setTab('alerts'); renderAlertForm(); document.getElementById('alert-target').value = '__total'; updateAlertFormUI()`);
     eqv(await ev(`[...document.querySelectorAll('#alert-cur option')].filter(o=>!o.hidden).map(o=>o.value)`), ['TWD', 'USD', 'PCT', 'PNL']);
     await ev(`document.getElementById('alert-target').value = 'ethereum'; updateAlertFormUI()`);
-    eqv(await ev(`[...document.querySelectorAll('#alert-cur option')].filter(o=>!o.hidden).map(o=>o.value)`), ['TWD', 'USD', 'PCT', 'SHARE']);
+    eqv(await ev(`[...document.querySelectorAll('#alert-cur option')].filter(o=>!o.hidden).map(o=>o.value)`), ['TWD', 'USD', 'PCT', 'SHARE', 'TRAIL', 'MVRV', 'NUPL']);
     await ev(`(()=>{ const $ = id => document.getElementById(id); $('alert-cur').value = 'SHARE'; updateAlertFormUI(); $('alert-op').value = 'above'; $('alert-value').value = '40'; addPriceAlert(); })()`);
     eqv(await ev(`priceAlerts[priceAlerts.length - 1].kind`), 'share');
   });

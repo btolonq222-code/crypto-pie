@@ -29,3 +29,7 @@ jobs:
         run: node tests/browser-extend.js
         env:
           BROWSER: /usr/bin/google-chrome
+      - name: 瀏覽器測試：提醒備註、底倉、執行紀錄（離線）
+        run: node tests/browser-plan.js
+        env:
+          BROWSER: /usr/bin/google-chrome

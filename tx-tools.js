@@ -427,8 +427,14 @@ async function workerCall(path, body){
   if(!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
   return j;
 }
+// 舊版 Worker（v3 以前）不認得備註與動作：先接在條件說明後面，推播照樣看得到（換算數量要更新 Worker 才有）
+function workerDesc(a, hide, v4){
+  const act = a.act === 'sell' ? '賣出' + (a.pct ? `可賣部位的 ${a.pct}%` : '') : a.act === 'buy' ? '買回' + (a.pct ? `已賣出部位的 ${a.pct}%` : a.amt && !hide ? ` NT$ ${fmtMoney(a.amt)}` : '') : '';
+  return alertDesc(a, hide) + (v4 ? '' : (act ? '｜' + act : '') + (a.note ? '｜備註：' + a.note : ''));
+}
 function buildWorkerConfig(){
-  const holdings = {}, hide = pushMasked(), v3 = workerCfg.v >= 3;
+  const holdings = {}, hide = pushMasked(), v3 = workerCfg.v >= 3, v4 = workerCfg.v >= 4;
+  const planCoins = [...new Set(priceAlerts.filter(a=>a.act && a.coin && !a.done).map(a=>a.coin))], pick = f => Object.fromEntries(planCoins.map(id=>[id, f(planCtx(id))])), tax = execTax();
   for(const id of allCoinIds()){ const q = totalQty(id); if(q > 0) holdings[id] = q; }
   const driftPfs = new Set(priceAlerts.filter(a=>a.kind === 'drift').map(a=>a.pf));
   const pfs = portfolios.filter(p=>driftPfs.has(p.id)).map(p=>({id: p.id, name: p.name, hold: cleanNumMap(p.holding), target: cleanNumMap(p.target)}));
@@ -436,7 +442,9 @@ function buildWorkerConfig(){
   const ids = new Set([...Object.keys(holdings), ...priceAlerts.map(a=>a.coin).filter(Boolean), ...pfs.flatMap(p=>Object.keys(p.hold)), ...dcaPlans.map(x=>x.coin)]);
   return {
     mask: hide,
-    alerts: priceAlerts.filter(a=>!(workerOldMask() && alertSecret(a))).map(a=>({id: a.id, kind: a.kind, coin: a.coin || null, pf: a.pf || null, op: a.op, cur: a.cur, value: a.value, armedAt: a.armedAt || 0, desc: alertDesc(a, hide), hide: hide && alertSecret(a)})),
+    alerts: priceAlerts.filter(a=>!a.done && !a.off && (v4 || !isPlanKind(a.kind)) && !(workerOldMask() && alertSecret(a))).map(a=>({id: a.id, kind: a.kind, coin: a.coin || null, pf: a.pf || null, op: a.op, cur: a.cur, value: a.value, armedAt: a.armedAt || 0, desc: workerDesc(a, hide, v4), hide: hide && alertSecret(a),
+      ...(v4 ? {note: a.note || '', act: a.act || '', pct: a.pct || 0, amt: a.amt || 0, days: a.days || 0, cm: isInd(a.kind) ? CM_ASSETS[a.coin] || '' : ''} : {})})),
+    ...(v4 ? {eff: pick(c=>c.hold), floors: pick(c=>c.floor), sold: pick(c=>c.sold), tax: tax.level ? {year: tax.year, text: execTaxText(tax, hide)} : null} : {}),
     pfs, holdings, symbols: Object.fromEntries([...ids].map(id=>[id, coinSymbol(id)])),
     cost: {total: Math.round(t.cost), complete: t.costComplete}, stables: Object.keys(holdings).filter(id=>catOf(id) === 'stable'),
     dca: dcaPlans.filter(x=>portfolios.some(p=>p.id === x.pfId)).map(x=>{
@@ -461,6 +469,7 @@ async function workerPush(force = false){
     cfg.updatedAt = Date.now();
     const r = await workerCall('/config', cfg);
     localStorage.setItem('worker_cfg_hash', hash);
+    if(!(workerCfg.v >= 4) && Number(r.v) >= 4) scheduleWorkerSync(); // 剛更新成新版：用新格式再送一次
     workerCfg.ok = true; workerCfg.lastPush = Date.now(); workerCfg.err = ''; workerCfg.v = Number(r.v) || 1; // v2 起支援穩定幣占比提醒
     renderWorkerStatus(`已同步：${r.alerts} 個提醒、${r.coins} 個幣種（${fmtTime(Date.now())}）`);
   }catch(e){
@@ -483,11 +492,12 @@ async function workerPull(){
   let changed = false;
   for(const [id, f] of Object.entries(st.fired || {})){
     const a = priceAlerts.find(x=>x.id === id);
-    if(!a || !(f.at >= (a.armedAt || 0))) continue;
+    if(!a || a.done || a.off || !(f.at >= (a.armedAt || 0))) continue;
     if(a.triggeredAt && a.triggeredAt >= f.at - 10*60*1000) continue; // 網頁自己已經觸發過
     if(a.kind === 'chg' && Date.now() - f.at >= CHG_REARM) continue;
     a.active = false; a.triggeredAt = f.at; a.hitValue = f.value;
     if(f.hitCoin) a.hitCoin = f.hitCoin;
+    for(const [k, v] of [['hitPx', f.px], ['high', f.high], ['highAt', f.highAt], ['time', f.time]]) if(v) a[k] = v;
     changed = true;
     notifyAlert(a, f.value, 'Worker', f.at);
   }
@@ -513,6 +523,7 @@ function renderWorkerStatus(msg){
   const parts = [workerCfg.ok ? '✅ 已啟用：由 Worker 負責推播提醒、定期定額與每日摘要。' : `⚠ 還沒同步成功${workerCfg.err ? '（' + workerCfg.err + '）' : ''}，網頁會自己推播。`];
   if(workerCfg.lastRun) parts.push(`Worker 上次檢查：${fmtTime(workerCfg.lastRun)}`);
   if(workerCfg.ok && !(workerCfg.v >= 3) && (pushMasked() || dcaPlans.some(x=>x.active && !dcaSimple(x)))) parts.push('⚠ Worker 是舊版，不支援「推播隱藏金額」和每月一次以外的定期定額；相關通知先由網頁推播（網頁要開著）。更新步驟見 README');
+  if(workerCfg.ok && !(workerCfg.v >= 4)) parts.push('⚠ Worker 是舊版：備註照常推播，但不會換算賣出數量，也不檢查回落、MVRV／NUPL 提醒（網頁開著時由網頁檢查）。更新步驟見 README');
   if(workerCfg.lastError) parts.push(`⚠ Worker 錯誤：${workerCfg.lastError}`);
   el.textContent = parts.join('｜');
 }

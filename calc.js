@@ -1286,3 +1286,112 @@ function findSimilarTxs(recs, txs, fileSrcs = new Set()){
   for(const r of left()){ const t = match(r, r.qty, r.price, x=>Math.abs(dayNum(x.date) - dayNum(r.date)) === 1); if(t){ out.set(r.src, t); used.add(t); } }
   return out;
 }
+
+/* ================= 提醒計畫：備註、底倉、賣出／買回、執行紀錄、回落 ================= */
+const NOTE_MAX = 200, TRAIL_DAYS_MAX = 300;
+const normalizeNote = s => [...String(s == null ? '' : s).replace(/[\s\u0000-\u001f\u007f]+/g, ' ').trim()].slice(0, NOTE_MAX).join('');
+// 只整理新增的欄位（備註、動作、百分比…），其他欄位原樣保留；沒有這些欄位的舊提醒不會被改動
+function normalizeAlert(a){
+  if(!a || typeof a !== 'object') return null;
+  if('note' in a){ a.note = normalizeNote(a.note); if(!a.note) delete a.note; }
+  if('act' in a && !['sell', 'buy'].includes(a.act)) delete a.act;
+  for(const k of ['pct', 'amt']) if(k in a){ a[k] = Number(a[k]); if(!(a[k] > 0) || !isFinite(a[k]) || (k === 'pct' && a[k] > 100)) delete a[k]; }
+  if(a.kind === 'trail') a.days = Math.min(TRAIL_DAYS_MAX, Math.max(1, Math.round(Number(a.days)) || 90));
+  return a;
+}
+// 底倉 {幣種: {mode:'qty'|'pct', qty, pct?, base?, at}}：比例在設定當下就換算成固定數量 qty，之後不跟著持倉縮水
+function normalizeFloors(m){
+  const out = {};
+  if(m && typeof m === 'object' && !Array.isArray(m)) for(const [id, f] of Object.entries(m)){
+    const qty = Number(f && f.qty);
+    if(!(qty > 0) || !isFinite(qty)) continue;
+    const pct = Number(f.pct), base = Number(f.base);
+    out[id] = f.mode === 'pct' && pct > 0 && pct <= 100 ? {mode: 'pct', qty, pct, base: base > 0 ? base : 0, at: Number(f.at) || 0} : {mode: 'qty', qty, at: Number(f.at) || 0};
+  }
+  return out;
+}
+function makeFloor(mode, v, hold, at){
+  v = Number(v);
+  if(!(v > 0) || !isFinite(v)) return null;
+  if(mode !== 'pct') return {mode: 'qty', qty: v, at};
+  return v <= 100 && hold > 0 ? {mode: 'pct', qty: +(hold * v / 100).toPrecision(12), pct: v, base: hold, at} : null;
+}
+// 執行紀錄：cost = 記錄當下的買入均價（台幣，null = 沒有均價）；pend = 持倉還沒反映這筆，base = 記錄當下的持倉數量
+function normalizeExec(x){
+  if(!x || typeof x !== 'object' || !x.coin) return null;
+  const qty = Number(x.qty), twd = Number(x.twd), usd = Number(x.usd), cost = Number(x.cost);
+  if(!(qty > 0) || !(twd > 0) || !isFinite(qty) || !isFinite(twd) || !/^\d{4}-\d{2}-\d{2}$/.test(x.date)) return null;
+  return {id: String(x.id), aid: x.aid ? String(x.aid) : '', coin: String(x.coin), side: x.side === 'buy' ? 'buy' : 'sell', qty, twd, usd: usd > 0 && isFinite(usd) ? usd : 0,
+    cur: x.cur === 'USD' ? 'USD' : 'TWD', date: x.date, at: Number(x.at) || 0, cost: x.cost != null && cost > 0 && isFinite(cost) ? cost : null, pf: x.pf ? String(x.pf) : '',
+    region: x.region === 'domestic' ? 'domestic' : 'overseas', desc: String(x.desc || '').slice(0, 200), ...(x.pend ? {pend: true, base: Number(x.base) || 0} : {})};
+}
+const execDelta = x => x.side === 'buy' ? x.qty : -x.qty;
+// 持倉數量已經反映了哪些執行紀錄（匯入交易、同步餘額或手動修改之後）：依序比對，容許 2% 差異（手續費）。回傳有沒有變動
+function settleExecList(list, coin, raw){
+  const p = list.filter(x=>x.coin === coin && x.pend);
+  if(!p.length) return false;
+  const d = raw - p[0].base;
+  for(let k = p.length; k > 0; k--){
+    const part = p.slice(0, k), s = part.reduce((t, x)=>t + execDelta(x), 0), tol = part[k - 1].qty * 0.02;
+    const oneWay = part.every(x=>x.side === part[0].side);
+    if(Math.abs(d - s) > tol && !(oneWay && Math.sign(d) === Math.sign(s) && Math.abs(d) >= Math.abs(s))) continue;
+    part.forEach(x=>{ delete x.pend; delete x.base; });
+    p.slice(k).forEach(x=>{ x.base = raw; });
+    return true;
+  }
+  return false;
+}
+const pendingQty = (list, coin) => list.reduce((t, x)=>x.coin === coin && x.pend ? t + execDelta(x) : t, 0);
+// 已賣出、還沒買回的數量與賣出均價
+function soldStats(list, coin){
+  let q = 0, usd = 0, twd = 0, back = 0;
+  for(const x of list) if(x.coin === coin){ if(x.side === 'buy') back += x.qty; else { q += x.qty; usd += x.qty * x.usd; twd += x.qty * x.twd; } }
+  return {sold: q, left: Math.max(0, +(q - back).toPrecision(12)), avgUsd: q > 0 ? usd / q : 0, avgTwd: q > 0 ? twd / q : 0};
+}
+// 年度已實現獲利（台幣）；沒有均價的不用 0 成本，另外計數。regionOf(x) 可覆寫境內外
+function execYear(list, year, regionOf = x=>x.region){
+  const r = {n: 0, unknown: 0, overseas: 0, domestic: 0, total: 0};
+  for(const x of list){
+    if(x.side !== 'sell' || x.date.slice(0, 4) !== String(year)) continue;
+    r.n++;
+    if(!(x.cost > 0)){ r.unknown++; continue; }
+    const g = (x.twd - x.cost) * x.qty;
+    r.total += g; r[regionOf(x) === 'domestic' ? 'domestic' : 'overseas'] += g;
+  }
+  return r;
+}
+// 提醒的動作換算成數量。hold 已扣掉還沒反映的執行紀錄；沒有動作回傳 null
+function alertPlan(a, {hold = 0, floor = 0, sold = 0, twd = 0} = {}){
+  if(!a || !a.coin || !['sell', 'buy'].includes(a.act)) return null;
+  const q = v => +v.toPrecision(12);
+  if(a.act === 'sell'){
+    const avail = hold - floor;
+    if(avail <= Math.max(hold, floor) * 1e-9) return {act: 'sell', atFloor: true, hold, floor, avail: 0, qty: 0};
+    return {act: 'sell', hold, floor, avail: q(avail), pct: a.pct || null, qty: a.pct > 0 ? q(avail * a.pct / 100) : null};
+  }
+  if(a.pct > 0) return {act: 'buy', pct: a.pct, sold, none: !(sold > 0), qty: sold > 0 ? q(sold * a.pct / 100) : 0};
+  return {act: 'buy', amt: a.amt || null, qty: a.amt > 0 && twd > 0 ? q(a.amt / twd) : null};
+}
+// 動作的說明文字；Worker 有同樣的一份，改的時候兩邊要一起改（測試會比對）。at = 計算時間的文字，hide = 隱藏數量與金額
+function planText(p, sym, at, hide = false){
+  if(!p) return '';
+  const n = v => hide ? '****' : `${Number(v).toLocaleString('en-US', {maximumFractionDigits: 8})}`;
+  if(p.act === 'sell'){
+    if(p.atFloor) return `已達底倉，不再賣出（持倉 ${n(p.hold)}、底倉 ${n(p.floor)} ${sym}；${at} 計算）`;
+    const tail = `可賣 ${n(p.avail)}、底倉 ${n(p.floor)}；依持倉計算於 ${at}`;
+    return p.pct ? `賣出可賣部位的 ${p.pct}% ≈ ${n(p.qty)} ${sym}（${tail}）` : `賣出（未設定百分比；${tail}）`;
+  }
+  if(p.pct) return p.none ? `買回已賣出部位的 ${p.pct}%：目前沒有還沒買回的賣出紀錄` : `買回已賣出部位的 ${p.pct}% ≈ ${n(p.qty)} ${sym}（尚未買回 ${n(p.sold)}；計算於 ${at}）`;
+  if(p.amt) return `買回 NT$ ${n(p.amt)}${p.qty === null ? '' : ` ≈ ${n(p.qty)} ${sym}`}（依市價計算於 ${at}）`;
+  return '買回（未設定百分比或金額）';
+}
+// 從回看期間的最高價回落多少 %。candles = [{t: 毫秒, high}]（日線），現價也算進高點；沒有資料回傳 null。Worker 有同樣的一份
+function trailState(candles, days, price, now){
+  if(!(price > 0) || !Array.isArray(candles)) return null;
+  const from = Math.floor(now / 864e5) * 864e5 - days * 864e5;
+  let high = 0, at = 0, first = Infinity;
+  for(const c of candles) if(c.t >= from && c.high > 0){ if(c.t < first) first = c.t; if(c.high > high){ high = c.high; at = c.t; } }
+  if(!high) return null;
+  if(price > high){ high = price; at = now; }
+  return {high, at, price, drop: (1 - price / high) * 100, covered: Math.round((now - first) / 864e5)};
+}
