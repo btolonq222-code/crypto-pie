@@ -88,6 +88,27 @@ runSuite(async ({ORIGIN, send, ev, navigate, check, assert, eqv, sleep})=>{
     for(const [k, note] of [['cost', '停損'], ['drift', '再平衡'], ['stable', '補現金']]){ await set(`tpl-${k}-note`, note); await ev(`addAlertTemplate('${k}')`); }
     eqv(await ev(`priceAlerts.slice(-3).map(x=>x.note)`), ['停損', '再平衡', '補現金']);
   });
+  let d;
+  await check('以金額買回：預覽、清單額度、超過餘額警告、編輯切換、執行後重算', async ()=>{
+    await ev(`window.__keep = JSON.stringify([portfolios[0].cryptos, portfolios[0].holding, execLog]); execLog = []; portfolios[0].cryptos = ['bitcoin', 'tether']; portfolios[0].holding = {bitcoin: 1, tether: 100000}; renderAlertForm(); renderAlerts()`); await price(50000);
+    await set('alert-target', 'bitcoin'); await set('alert-act', 'buy'); await set('alert-mode', 'amt');
+    eqv(await ev(`['mode', 'pct', 'amt', 'cpct'].map(x=>document.getElementById('alert-' + x + '-row').hidden)`), [false, true, false, true]);
+    const pv = () => text('alert-plan-preview');
+    await set('alert-amt', '25000'); assert((await pv()).includes('25,000 USDT ≈ 0.5 BTC'), await pv());
+    await set('alert-amt', '150000'); assert((await pv()).includes('⚠') && (await pv()).includes('最多買 2 BTC') && (await ev(`document.getElementById('alert-plan-preview').className`)) === 'warn', await pv());
+    await set('alert-mode', 'cpct'); await set('alert-cpct', '25'); assert((await pv()).includes('25,000 USDT ≈ 0.5 BTC'), await pv());
+    d = await add('USD', 'below', 1000, {act: 'buy', mode: 'amt', amt: '150000'}); const e = await add('USD', 'below', 1000, {act: 'buy', mode: 'cpct', cpct: '25'});
+    assert((await item(d)).includes('目前可用穩定幣 100,000') && (await item(d)).includes('金額不足') && (await item(b)).includes('目前還剩可賣 0.6 BTC'), await item(b));
+    await shot('cash-short', '#alert-list'); await act(d, 'edit');
+    const vis = () => ev(`[...document.querySelectorAll('.al-form [data-m]')].filter(x=>!x.hidden).map(x=>x.dataset.m).join()`), pick = (f, v) => ev(`(()=>{ const i = document.querySelector('.al-form [data-f="${f}"]'); i.value = '${v}'; i.dispatchEvent(new Event('change', {bubbles: true})); })()`);
+    eqv(await vis(), 'buy,amt'); await pick('mode', 'cpct'); eqv(await vis(), 'buy,cpct'); await pick('act', 'sell'); eqv(await vis(), 'pct'); await pick('act', 'buy'); await pick('mode', 'amt');
+    await field('amt', '25000'); await act(d, 'form-ok'); assert((await item(d)).includes('25,000 USDT ≈ 0.5 BTC'), await item(d));
+    await act(d, 'exec'); eqv(await ev(`['price', 'qty', 'stb'].map(f=>document.querySelector('.al-form [data-f="' + f + '"]').value)`), ['50000', '0.5', 'tether']); await act(d, 'form-ok');
+    assert((await item(e)).includes('目前可用穩定幣 75,000') && (await item(e)).includes('18,750 USDT ≈ 0.375 BTC') && (await item(d)).includes('餘額還沒反映'), await item(e));
+    await ev(`portfolios[0].holding = {bitcoin: 1.5, tether: 75000}; renderAlerts()`); assert((await item(e)).includes('目前可用穩定幣 75,000') && !(await item(d)).includes('還沒反映'), await item(d));
+    await act(b, 'exec'); await field('qty', '0.22'); await act(b, 'form-ok'); assert((await item(b)).includes('已執行'));
+    await act(b, 'undo-exec'); assert((await item(b)).includes('還剩可賣 1.1 BTC'), await item(b)); await act(d, 'undo-exec');
+  });
   await check('深色、淺色與手機寬度不跑版', async ()=>{
     for(const [w, h, m] of [[1366, 900, false], [390, 844, true]]) for(const th of ['light', 'dark']){
       await size(w, h, m); await ev(`theme !== '${th}' && toggleTheme(); document.getElementById('alert-banner').innerHTML = ''`); await sleep(200);
@@ -95,10 +116,13 @@ runSuite(async ({ORIGIN, send, ev, navigate, check, assert, eqv, sleep})=>{
       eqv(await ev(`document.documentElement.scrollWidth > innerWidth`), false, `${w} ${th}`);
       const small = await ev(`[...document.querySelectorAll('#pane-alerts input, #pane-alerts select')].filter(e=>e.offsetParent && e.type !== 'checkbox' && parseFloat(getComputedStyle(e).fontSize) < 16).length`); if(m) eqv(small, 0);
       await shot(`list-${w}-${th}`, '#alert-target'); if(m) await act(b, 'form-cancel');
+      for(const mode of ['edit', 'exec']){ await act(d, mode); eqv(await ev(`document.documentElement.scrollWidth > innerWidth`), false, `買回 ${mode} ${w}`); await shot(`buy-${mode}-${w}-${th}`, `#alert-list [data-id="${d}"]`); await act(d, 'form-cancel'); }
+      await set('alert-target', 'bitcoin'); await set('alert-act', 'buy'); await set('alert-mode', 'amt'); await set('alert-amt', '150000'); eqv(await ev(`document.documentElement.scrollWidth > innerWidth`), false, `新增 ${w}`); await shot(`new-${w}-${th}`, '#alert-target');
       await shot(`floor-${w}-${th}`, '#floor-coin');
     }
   });
   await check('刪除測試提醒、執行紀錄與底倉後，原本的資料完好', async ()=>{
+    await ev(`[portfolios[0].cryptos, portfolios[0].holding, execLog] = JSON.parse(__keep); renderAlerts()`);
     for(const id of await ev(`priceAlerts.map(x=>x.id).filter(x=>x !== 'old')`)) await act(id, 'del');
     await ev(`document.querySelectorAll('[data-exec-del]').forEach(x=>x.click()); document.querySelector('[data-floor-del]').click()`);
     eqv(await ev(`[floors, execLog]`), [{}, []]);

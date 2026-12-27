@@ -768,7 +768,7 @@ module.exports = ({test, section, run, eq, near, ok, setPortfolio})=>{
     const w = await import('../worker/crypto-pie-worker.mjs'), now = Date.now();
     const cfg = w.sanitizeConfig({alerts: [{id: 's', kind: 'stable', op: 'below', cur: '%', value: 10, desc: '穩定幣'}], holdings: {bitcoin: 1, tether: 5}, stables: ['tether']});
     const px = t => ({bitcoin: {usd: 95, twd: 95}, tether: {usd: t, twd: t}});
-    eq([cfg.stables, w.evaluate(cfg, px(1), {}, now).messages.length, w.evaluate(cfg, px(5), {}, now).messages.length, w.evaluate(cfg, {bitcoin: {usd: 1, twd: 1}}, {}, now).messages.length, w.WORKER_VER], [['tether'], 1, 0, 0, 4]);
+    eq([cfg.stables, w.evaluate(cfg, px(1), {}, now).messages.length, w.evaluate(cfg, px(5), {}, now).messages.length, w.evaluate(cfg, {bitcoin: {usd: 1, twd: 1}}, {}, now).messages.length, w.WORKER_VER], [['tether'], 1, 0, 0, 5]);
   });
 
   section('第三批：定期定額週期、來源與篩選、疑似重複、隱私');
@@ -928,6 +928,51 @@ module.exports = ({test, section, run, eq, near, ok, setPortfolio})=>{
       eq(w.planText(p, 'BTC', 'T', k), run(`planText(${JSON.stringify(p)}, 'BTC', 'T', ${k})`));
     ok(w.evaluate({...c4, floors: {bitcoin: 2}}, px, {}, T0).messages[0].includes('已達底倉，不再賣出'));
     run(`sendPush = __sp; Object.assign(pushCfg, {tgToken: '', tgChat: '', mask: 'auto'})`); done();
+  });
+  const cashSeed = (extra = '') => seed(`Object.assign(portfolios[0], {cryptos: ['bitcoin', 'tether', 'usd-coin'], holding: {bitcoin: 1, tether: 60000, 'usd-coin': 40000}}); lastPrices.bitcoin = {usd: 50000, twd: 1600000, chg24: 0, ts: Date.now()}; ${extra}`);
+  const buyTxt = o => run(`alertPlanText(${JSON.stringify({coin: 'bitcoin', act: 'buy', ...o})})`), buyPlan = o => run(`alertPlanOf(${JSON.stringify({coin: 'bitcoin', act: 'buy', ...o})})`);
+  test('以金額買回：25,000 USDT 與可用穩定幣 25% 都是 0.5 顆；超過餘額時警告、數量以餘額為上限', ()=>{
+    cashSeed(); eq(run(`stableCash()`), 100000);
+    for(const o of [{amt: 25000, unit: 'USDT'}, {amt: 25000, unit: 'USDC'}, {cpct: 25}]){ const p = buyPlan(o), t = buyTxt(o); eq([p.need, p.qty, p.short], [25000, 0.5, false]); ok(t.includes('25,000 USD') && t.includes('≈ 0.5 BTC') && t.includes('計算於') && !t.includes('⚠'), t); }
+    eq(buyPlan({cpct: 100}).qty, 2); eq(buyPlan({amt: 100000, unit: 'USDT'}).short, false, '剛好等於餘額');
+    const p = buyPlan({amt: 150000, unit: 'USDT'}), t = buyTxt({amt: 150000, unit: 'USDT'}); eq([p.short, p.qty], [true, 2]); ok(t.includes('⚠') && t.includes('金額不足') && t.includes('最多買 2 BTC') && !t.includes('3 BTC'), t);
+    ok(!/\d{3}|0\.5/.test(run(`alertPlanText({coin: 'bitcoin', act: 'buy', cpct: 25}, true)`).replace(/US\$ 50,000/, '').replace(/計算於.*/, '')), '隱藏金額');
+    run(`Object.assign(portfolios[0].holding, {tether: 0, 'usd-coin': 0})`); for(const o of [{amt: 100, unit: 'USDT'}, {cpct: 25}]){ eq(buyPlan(o).qty, 0); ok(buyTxt(o).includes('沒有可用穩定幣')); }
+    // 百分比模式：有追蹤穩定幣才檢查餘額；台幣金額（舊格式）不受影響
+    run(`Object.assign(portfolios[0].holding, {tether: 1000}); execLog = [{id: 's', coin: 'bitcoin', side: 'sell', qty: 0.4, twd: 3e6, usd: 1e5, date: '2024-01-01'}]`);
+    eq([buyPlan({pct: 25}).short, buyPlan({pct: 25}).qty], [true, 0.02]); ok(buyTxt({pct: 25}).includes('約需 5,000 USDT') && buyTxt({pct: 25}).includes('最多買 0.02 BTC'), buyTxt({pct: 25}));
+    eq(run(`portfolios[0].cryptos = ['bitcoin']; portfolios[0].holding = {bitcoin: 1}; stableCash()`), null); eq(buyPlan({pct: 25}).qty, 0.1); eq(buyPlan({amt: 160000}).qty, 0.1);
+    eq(run(`[normalizeAlert({id: 1, act: 'buy', amt: 5, unit: 'X', cpct: 200}), normalizeAlert({id: 2, act: 'buy', cpct: 25}), normalizeAlert({id: 3, act: 'buy', amt: 5})]`), [{id: 1, act: 'buy', amt: 5}, {id: 2, act: 'buy', cpct: 25}, {id: 3, act: 'buy', amt: 5}]);
+    eq(run(`[readPlan({act: 'buy', mode: 'amt', amt: '9', unit: 'USDC', pct: '5'}), readPlan({act: 'buy', mode: 'amt', amt: '9', unit: 'TWD'}), !!readPlan({act: 'buy', mode: 'cpct', cpct: '101'}).err, !!readPlan({act: 'buy', mode: 'amt', amt: ''}).err]`), [{act: 'buy', amt: 9, unit: 'USDC'}, {act: 'buy', amt: 9}, true, true]);
+    done();
+  });
+  test('執行買回與賣出：穩定幣先推算、下一階重算，餘額更新後自動對帳、不重複扣；備份保留', ()=>{
+    const A = o => JSON.stringify({kind: 'coin', coin: 'bitcoin', op: 'below', cur: 'USD', value: 1, active: true, ...o});
+    const ex = (i, f) => run(`recordExec(priceAlerts[${i}], Object.assign(${JSON.stringify({price: '50000', cur: 'USD', pend: '1', stb: 'tether', ...f})}, {date: localDateStr()}))`);
+    cashSeed(`floors = {bitcoin: makeFloor('qty', 0.4, 1, 5)}; priceAlerts = [${A({id: 'b1', act: 'buy', cpct: 25})}, ${A({id: 'b2', act: 'buy', cpct: 25})}, ${A({id: 's1', act: 'sell', pct: 50})}, ${A({id: 's2', act: 'sell', pct: 50})}]`);
+    ok(run(`planLeftText(priceAlerts[2])`).includes('還剩可賣 0.6 BTC'), run(`planLeftText(priceAlerts[2])`)); ok(run(`planLeftText(priceAlerts[0])`).includes('可用穩定幣 100,000'));
+    eq(ex(2, {side: 'sell', qty: '0.3'}), ''); eq(run(`[stableCash(), totalQty('tether')]`), [115000, 60000], '賣出收到 15,000，不改持倉'); ok(run(`planLeftText(priceAlerts[3])`).includes('還剩可賣 0.3 BTC'));
+    eq(ex(0, {side: 'buy', qty: '0.1'}), ''); eq(run(`[stableCash(), alertPlanOf(priceAlerts[1]).need, soldStats(execLog, 'bitcoin').left]`), [110000, 27500, 0.2]);
+    const bk = run(`JSON.stringify(buildBackup())`); eq(run(`execLog.map(normalizeExec)`), run(`execLog`)); ok(run(`applyBackupData(${bk})`)); eq(run(`stableCash()`), 110000, '備份還原後推算不變');
+    // 只反映 BTC：穩定幣仍用推算值；再反映 USDT：合計不變
+    run(`portfolios[0].holding.bitcoin = 0.8; settleExecs()`); eq(run(`[execLog.some(x=>x.pend), effHold('bitcoin'), stableCash()]`), [false, 0.8, 110000]);
+    run(`portfolios[0].holding.tether = 70000; settleExecs()`); eq(run(`[execLog.some(x=>x.sPend), stableCash()]`), [false, 110000]);
+    // 沒收付穩定幣的紀錄、舊的執行紀錄不影響
+    eq(run(`(execLog.push(normalizeExec({id: 'o', coin: 'bitcoin', side: 'sell', qty: 1, twd: 1, usd: 1, date: '2024-01-01'})), ['stb' in execLog[2], stableCash()])`), [false, 110000]);
+    done();
+  });
+  test('以金額買回的 Worker：文字和網頁相同；第 4 版收不到會被誤認成台幣的金額', async ()=>{
+    const w = await W();
+    cashSeed(`priceAlerts = [{id: 'a', kind: 'coin', coin: 'bitcoin', op: 'below', cur: 'USD', value: 60000, act: 'buy', amt: 25000, unit: 'USDT', active: true}, {id: 'c', kind: 'coin', coin: 'bitcoin', op: 'below', cur: 'USD', value: 60000, act: 'buy', cpct: 25, active: true}, {id: 'x', kind: 'coin', coin: 'bitcoin', op: 'below', cur: 'USD', value: 60000, act: 'buy', amt: 150000, unit: 'USDC', active: true}, {id: 't', kind: 'coin', coin: 'bitcoin', op: 'below', cur: 'USD', value: 60000, act: 'buy', amt: 160000, active: true}]`);
+    const mk = v => w.sanitizeConfig(JSON.parse(run(`(()=>{ const o = [workerCfg.v, pushCfg.mask]; workerCfg.v = ${v}; pushCfg.mask = 'off'; const c = JSON.stringify(buildWorkerConfig()); [workerCfg.v, pushCfg.mask] = o; return c; })()`)));
+    const px = {bitcoin: {usd: 50000, twd: 1600000, chg24: 0}}, m = w.evaluate(mk(5), px, {}, T0).messages;
+    for(const t of m.slice(0, 2)) ok(t.includes('🟢買回') && t.includes('25,000 USDT ≈ 0.5 BTC') && t.includes('計算於'), t);
+    ok(m[2].includes('⚠') && m[2].includes('最多買 2 BTC'), m[2]); ok(m[3].includes('NT$ 160,000 ≈ 0.1 BTC'), m[3]);
+    const half = w.evaluate({...mk(5), cash: 40000}, px, {}, T0).messages[1]; ok(half.includes('10,000 USDT ≈ 0.2 BTC'), '觸發時依最新餘額重算');
+    const c4 = mk(4); eq(c4.alerts.map(a=>[a.act || '', a.amt || 0]), [['', 0], ['', 0], ['', 0], ['buy', 160000]]); ok(c4.alerts[0].desc.includes('買回 25,000 USDT') && c4.alerts[1].desc.includes('25%'), c4.alerts[0].desc);
+    for(const o of [{amt: 25000, unit: 'USDT'}, {cpct: 25}, {amt: 150000, unit: 'USDC'}, {pct: 10}]) for(const cash of [0, 1000, 100000]) for(const k of [true, false]){
+      const a = {coin: 'bitcoin', act: 'buy', ...o}, c = {sold: 1, usd: 50000, cash}; eq(w.planText(w.alertPlan(a, c), 'BTC', 'T', k), run(`planText(alertPlan(${JSON.stringify(a)}, ${JSON.stringify(c)}), 'BTC', 'T', ${k})`)); }
+    done();
   });
   test('回落提醒：假價格序列觸發後暫停，回看期間外的高點不算（網頁與 Worker）', async ()=>{
     const w = await W(), D = 864e5, bars = [[-120, 200000], [-60, 100000], [-1, 90000]].map(([d, high])=>({t: Math.floor(T0 / D) * D + d * D, high}));

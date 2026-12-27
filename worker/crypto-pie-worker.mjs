@@ -103,10 +103,11 @@ const ALERT_TITLE = {trail: '回落提醒', mvrv: '指標提醒', nupl: '指標�
 
 // 2：支援「穩定幣占比」提醒；3：支援推播隱藏金額（mask）與每月一次以外的定期定額。網頁依此判斷舊版 Worker 要不要改由網頁推播
 // 4：備註、賣出／買回動作與底倉換算、回落提醒、MVRV／NUPL
-export const WORKER_VER = 4;
+// 5：買回可以用 USDT／USDC 金額或可用穩定幣的 %，並檢查可用穩定幣
+export const WORKER_VER = 5;
 
 /* ---------------- 提醒計畫（和網頁 calc.js 相同的一份，改的時候兩邊要一起改） ---------------- */
-export function alertPlan(a, {hold = 0, floor = 0, sold = 0, twd = 0} = {}){
+export function alertPlan(a, {hold = 0, floor = 0, sold = 0, twd = 0, usd = 0, cash = null} = {}){
   if(!a || !a.coin || !['sell', 'buy'].includes(a.act)) return null;
   const q = v => +v.toPrecision(12);
   if(a.act === 'sell'){
@@ -114,7 +115,15 @@ export function alertPlan(a, {hold = 0, floor = 0, sold = 0, twd = 0} = {}){
     if(avail <= Math.max(hold, floor) * 1e-9) return {act: 'sell', atFloor: true, hold, floor, avail: 0, qty: 0};
     return {act: 'sell', hold, floor, avail: q(avail), pct: a.pct || null, qty: a.pct > 0 ? q(avail * a.pct / 100) : null};
   }
-  if(a.pct > 0) return {act: 'buy', pct: a.pct, sold, none: !(sold > 0), qty: sold > 0 ? q(sold * a.pct / 100) : 0};
+  const have = Math.max(0, Number(cash) || 0), over = v => v > have * (1 + 1e-9);
+  if(a.pct > 0){
+    const full = sold > 0 ? q(sold * a.pct / 100) : 0, p = {act: 'buy', pct: a.pct, sold, none: !(sold > 0), qty: full};
+    return cash !== null && usd > 0 && over(full * usd) ? Object.assign(p, {short: true, need: q(full * usd), cash: have, qty: q(have / usd)}) : p;
+  }
+  if(a.cpct > 0 || (a.amt > 0 && a.unit)){
+    const need = a.cpct > 0 ? q(have * a.cpct / 100) : a.amt, short = !(have > 0) || over(need);
+    return {act: 'buy', cpct: a.cpct || null, need, unit: a.unit || 'USDT', cash: have, short, px: usd, qty: usd > 0 ? q((short ? have : need) / usd) : null};
+  }
   return {act: 'buy', amt: a.amt || null, qty: a.amt > 0 && twd > 0 ? q(a.amt / twd) : null};
 }
 export function planText(p, sym, at, hide = false){
@@ -125,6 +134,13 @@ export function planText(p, sym, at, hide = false){
     const tail = `可賣 ${n(p.avail)}、底倉 ${n(p.floor)}；依持倉計算於 ${at}`;
     return p.pct ? `賣出可賣部位的 ${p.pct}% ≈ ${n(p.qty)} ${sym}（${tail}）` : `賣出（未設定百分比；${tail}）`;
   }
+  const most = p.short ? `⚠ 可用穩定幣只有 ${n(p.cash)}，金額不足${p.qty > 0 ? `，最多買 ${n(p.qty)} ${sym}` : ''}（計算於 ${at}）` : '';
+  if(p.unit){
+    if(!(p.cash > 0)) return `${p.cpct ? `用可用穩定幣的 ${p.cpct}% 買回` : `買回 ${n(p.need)} ${p.unit}`}：⚠ 目前沒有可用穩定幣（USDT＋USDC），無法買回（計算於 ${at}）`;
+    const what = p.cpct ? `用可用穩定幣的 ${p.cpct}% 買回：${n(p.need)} ${p.unit}` : `買回 ${n(p.need)} ${p.unit}`;
+    return p.short ? `${what}：${most}` : `${what}${p.qty === null ? '' : ` ≈ ${n(p.qty)} ${sym}`}（${p.px > 0 ? `以 US$ ${Number(p.px).toLocaleString('en-US', {maximumFractionDigits: 8})} 計算，` : ''}可用穩定幣 ${n(p.cash)}；計算於 ${at}）`;
+  }
+  if(p.short) return `買回已賣出部位的 ${p.pct}%，約需 ${n(p.need)} USDT：${most}`;
   if(p.pct) return p.none ? `買回已賣出部位的 ${p.pct}%：目前沒有還沒買回的賣出紀錄` : `買回已賣出部位的 ${p.pct}% ≈ ${n(p.qty)} ${sym}（尚未買回 ${n(p.sold)}；計算於 ${at}）`;
   if(p.amt) return `買回 NT$ ${n(p.amt)}${p.qty === null ? '' : ` ≈ ${n(p.qty)} ${sym}`}（依市價計算於 ${at}）`;
   return '買回（未設定百分比或金額）';
@@ -148,7 +164,8 @@ const waiting = (a, state, now) => { const f = (state.fired || {})[a.id]; return
 
 // 推播裡的動作、備註與稅務提醒（各一行）；數量依網頁最近一次同步的持倉計算
 export function planLines(a, cfg, prices, now){
-  const p = alertPlan(a, {hold: (cfg.eff || {})[a.coin] || 0, floor: (cfg.floors || {})[a.coin] || 0, sold: (cfg.sold || {})[a.coin] || 0, twd: prices[a.coin] ? prices[a.coin].twd : 0});
+  const p = alertPlan(a, {hold: (cfg.eff || {})[a.coin] || 0, floor: (cfg.floors || {})[a.coin] || 0, sold: (cfg.sold || {})[a.coin] || 0, twd: prices[a.coin] ? prices[a.coin].twd : 0,
+    usd: prices[a.coin] ? prices[a.coin].usd : 0, cash: cfg.cash == null ? null : cfg.cash});
   const out = [];
   if(p) out.push(`👉 ${planText(p, symOf(cfg, a.coin), stamp(now, cfg.tz), cfg.mask)}${cfg.updatedAt ? `，持倉同步於 ${stamp(cfg.updatedAt, cfg.tz)}` : ''}`);
   if(a.note) out.push(`📝 ${a.note}`);
@@ -263,7 +280,7 @@ export function sanitizeConfig(c){
   const alerts = (Array.isArray(c.alerts) ? c.alerts : []).slice(0, 200).filter(a=>a && a.id && ['total', 'coin', 'drift', 'chg', 'pnl', 'share', 'stable', 'trail', 'mvrv', 'nupl'].includes(a.kind))
     .map(a=>({id: str(a.id, 40), kind: a.kind, coin: a.coin ? str(a.coin, 80) : null, pf: a.pf ? str(a.pf, 40) : null, op: str(a.op, 10), cur: str(a.cur, 5),
               value: num(a.value), armedAt: num(a.armedAt), desc: str(a.desc), ...(a.hide ? {hide: true} : {}),
-              ...(a.note ? {note: str(a.note, 400)} : {}), ...(['sell', 'buy'].includes(a.act) ? {act: a.act, pct: Math.min(100, Math.max(0, num(a.pct))), amt: Math.max(0, num(a.amt))} : {}),
+              ...(a.note ? {note: str(a.note, 400)} : {}), ...(['sell', 'buy'].includes(a.act) ? {act: a.act, pct: Math.min(100, Math.max(0, num(a.pct))), amt: Math.max(0, num(a.amt)), ...(['USDT', 'USDC'].includes(a.unit) ? {unit: a.unit} : {}), ...(num(a.cpct) > 0 ? {cpct: Math.min(100, num(a.cpct))} : {})} : {}),
               ...(a.kind === 'trail' ? {days: Math.min(300, Math.max(1, Math.round(num(a.days)) || 90))} : {}), ...(isInd(a.kind) ? {cm: /^[a-z0-9_]{1,20}$/.test(a.cm) ? a.cm : ''} : {})}));
   const pfs = (Array.isArray(c.pfs) ? c.pfs : []).slice(0, 50).map(p=>({id: str(p.id, 40), name: str(p.name, 60), hold: map(p.hold), target: map(p.target)}));
   const dca = (Array.isArray(c.dca) ? c.dca : []).slice(0, 100).map(x=>({id: str(x.id, 40), coin: str(x.coin, 80), amount: num(x.amount), day: num(x.day),
@@ -275,7 +292,7 @@ export function sanitizeConfig(c){
     cost: {total: num(c.cost && c.cost.total), complete: !!(c.cost && c.cost.complete)},
     push: {tgToken: str(push.tgToken), tgChat: str(push.tgChat, 40), dcHook: str(push.dcHook, 300)},
     stables: (Array.isArray(c.stables) ? c.stables : []).slice(0, 100).map(x=>str(x, 80)),
-    eff: map(c.eff), floors: map(c.floors), sold: map(c.sold), tax: c.tax && c.tax.text ? {year: str(c.tax.year, 4), text: str(c.tax.text, 300)} : null,
+    eff: map(c.eff), floors: map(c.floors), sold: map(c.sold), cash: c.cash == null ? null : Math.max(0, num(c.cash)), tax: c.tax && c.tax.text ? {year: str(c.tax.year, 4), text: str(c.tax.text, 300)} : null,
     alertsPush: c.alertsPush !== false, daily: {on: !!(c.daily && c.daily.on), hour: num(c.daily && c.daily.hour)},
     mask: !!c.mask, tz: Math.max(-720, Math.min(840, num(c.tz))), updatedAt: num(c.updatedAt)};
 }

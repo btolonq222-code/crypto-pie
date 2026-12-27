@@ -16,10 +16,18 @@ function applyPlanBackup(data){
 function settleExecs(){
   let ch = false;
   for(const id of new Set(execLog.filter(x=>x.pend).map(x=>x.coin))) if(settleExecList(execLog, id, totalQty(id))) ch = true;
+  for(const id of CASH_IDS) if(settleStableList(execLog, id, totalQty(id))) ch = true;
   if(ch) saveExecs();
 }
 const effHold = id => Math.max(0, +(totalQty(id) + pendingQty(execLog, id)).toPrecision(12));
-const planCtx = id => ({hold: effHold(id), floor: floors[id] ? floors[id].qty : 0, sold: soldStats(execLog, id).left, twd: priceOf(lastPrices, id).twd});
+// 可用穩定幣（USDT＋USDC，視為等值美元）：持倉加上還沒反映的執行紀錄；完全沒有追蹤時是 null
+const cashPart = id => totalQty(id) + pendingQty(execLog, id) + pendingStable(execLog, id);
+function stableCash(){
+  const ids = allCoinIds();
+  if(!CASH_IDS.some(id=>ids.includes(id) || execLog.some(x=>x.stb === id && x.sPend))) return null;
+  return Math.max(0, +CASH_IDS.reduce((t, id)=>t + cashPart(id), 0).toPrecision(12));
+}
+const planCtx = id => ({hold: effHold(id), floor: floors[id] ? floors[id].qty : 0, sold: soldStats(execLog, id).left, twd: priceOf(lastPrices, id).twd, usd: priceOf(lastPrices, id).usd, cash: stableCash()});
 const alertPlanOf = a => alertPlan(a, a.coin ? planCtx(a.coin) : {});
 const alertPlanText = (a, hide) => planText(alertPlanOf(a), coinSymbol(a.coin || ''), fmtTime(Date.now()), hide);
 
@@ -150,46 +158,91 @@ function execText(x){
   const px = x.cur === 'USD' ? usdText(x.usd) : `NT$ ${fmtMoney(x.twd, x.twd < 1 ? 8 : 2)}`;
   return `${x.date} 以 ${px} ${SIDE[x.side][1]} ${M(fmtQty(x.qty))} ${coinSymbol(x.coin)}${execProfitText(x)}`;
 }
+// 清單上每條賣出／買回提醒目前的額度
+function planLeftText(a){
+  if(a.done || !a.coin || !SIDE[a.act]) return '';
+  if(a.act === 'sell'){
+    const c = planCtx(a.coin), left = Math.max(0, +(c.hold - c.floor).toPrecision(12));
+    return `目前還剩可賣 ${M(fmtQty(left))} ${coinSymbol(a.coin)}（持倉 ${M(fmtQty(c.hold))} − 底倉 ${M(fmtQty(c.floor))}${pendingQty(execLog, a.coin) ? '，已計入執行紀錄' : ''}）`;
+  }
+  const cash = stableCash();
+  if(cash === null) return '目前可用穩定幣 0（持倉中沒有 USDT／USDC）';
+  return `目前可用穩定幣 ${M(fmtMoney(cash))}（USDT ${M(fmtMoney(cashPart('tether')))}＋USDC ${M(fmtMoney(cashPart('usd-coin')))}${CASH_IDS.some(id=>pendingStable(execLog, id)) ? '，已計入執行紀錄' : ''}）`;
+}
 function alertExtraHtml(a){
-  const plan = a.done ? '' : alertPlanText(a, privacyOn), data = planDataHtml(a);
-  return (data ? `<div class="al-line muted">${data}</div>` : '') + (plan ? `<div class="al-line al-plan">👉 ${esc(plan)}</div>` : '') + (a.note ? `<div class="al-line al-note">📝 ${esc(a.note)}</div>` : '') +
+  const p = a.done ? null : alertPlanOf(a), plan = p ? alertPlanText(a, privacyOn) : '', data = planDataHtml(a), left = planLeftText(a);
+  return (data ? `<div class="al-line muted">${data}</div>` : '') + (plan ? `<div class="al-line al-plan${p.short ? ' warn' : ''}">👉 ${esc(plan)}</div>` : '') + (left ? `<div class="al-line al-left">💰 ${esc(left)}</div>` : '') + (a.note ? `<div class="al-line al-note">📝 ${esc(a.note)}</div>` : '') +
     execsOf(a).map(x=>`<div class="al-line al-exec">✅ ${esc(execText(x))}${pendHtml(x)}</div>`).join('') + (alertForm && alertForm.id === a.id ? alertFormHtml(a) : '');
 }
-const pendHtml = x => x.pend ? ` <span class="muted">（持倉還沒反映，建議數量已先${x.side === 'sell' ? '扣掉' : '加上'}）</span> <button class="btn soft" data-settle="${esc(x.id)}">持倉已更新</button>` : '';
+const pendWhat = x => [x.pend ? `持倉還沒反映，建議數量已先${x.side === 'sell' ? '扣掉' : '加上'}` : '', x.sPend ? `${coinSymbol(x.stb)} 餘額還沒反映，可用穩定幣已先${x.side === 'sell' ? '加上' : '扣掉'} ${M(fmtMoney(x.qty * x.usd))}` : ''].filter(Boolean).join('；');
+const pendHtml = x => x.pend || x.sPend ? ` <span class="muted">（${esc(pendWhat(x))}）</span> <button class="btn soft" data-settle="${esc(x.id)}">持倉已更新</button>` : '';
 function alertButtonsHtml(a){
   return (a.done ? '<button class="btn soft" data-act="undo-exec">撤銷執行</button>' : '') + (a.coin && !a.done ? '<button class="btn soft" data-act="exec">已執行</button>' : '') + '<button class="btn soft" data-act="edit">編輯</button>';
 }
+// 買回方式：pct 已賣出數量的 %、amt 金額、cpct 可用穩定幣的 %
+const BUY_MODES = [['pct', '以百分比買回（已賣出數量的 %）'], ['amt', '以金額買回'], ['cpct', '以金額買回（可用穩定幣的 %）']];
+const buyModeOf = a => a.cpct ? 'cpct' : a.amt ? 'amt' : 'pct';
+const CASH_UNIT = {USDT: 'tether', USDC: 'usd-coin'};
+// 執行時預選的穩定幣：提醒指定的，否則餘額較多的；舊的台幣金額不計
+function defaultStable(a){
+  if(CASH_IDS.includes(a.coin) || (a.act === 'buy' && a.amt && !a.unit)) return '';
+  return CASH_UNIT[a.unit] || (cashPart('usd-coin') > cashPart('tether') ? 'usd-coin' : 'tether');
+}
+// 編輯表單只顯示目前動作與買回方式用得到的欄位
+function syncEditForm(){
+  const f = readAlertForm(), box = document.querySelector('#alert-list .al-form');
+  if(!box || !('act' in f)) return;
+  const mode = f.act === 'buy' ? f.mode : f.act === 'sell' ? 'pct' : '';
+  box.querySelectorAll('[data-m]').forEach(l=>{ l.hidden = l.dataset.m === 'buy' ? f.act !== 'buy' : l.dataset.m !== mode; });
+  box.querySelector('[data-pct-label]').textContent = f.act === 'buy' ? '買回已賣出部位的' : '賣出可賣部位的';
+}
 const numInput = (name, v, extra = '') => `<input type="number" min="0" step="any" data-f="${name}" value="${v == null || !isFinite(v) ? '' : esc(v)}" ${extra}>`;
 function alertFormHtml(a){
+  const bm = buyModeOf(a), hid = m => (m === 'buy' ? a.act === 'buy' : a.act === 'buy' ? m === bm : a.act === 'sell' && m === 'pct') ? '' : ' hidden';
   const opt = (v, t, cur) => `<option value="${esc(v)}"${v === cur ? ' selected' : ''}>${esc(t)}</option>`;
   const end = `<div class="alert-form"><button class="btn" data-act="form-ok">${alertForm.mode === 'edit' ? '儲存' : '確認已執行'}</button><button class="btn soft" data-act="form-cancel">取消</button></div><div class="warn al-err" role="alert"></div>`;
   if(alertForm.mode === 'edit') return `<div class="al-form">${a.coin ? `<div class="alert-form"><label>動作 <select data-f="act">${opt('', '只提醒', a.act || '')}${opt('sell', '賣出', a.act)}${opt('buy', '買回', a.act)}</select></label>
-      <label>賣出可賣部位（或買回已賣出部位）的 ${numInput('pct', a.pct, 'max="100" style="width:80px;"')} %</label><label>或買回金額 NT$ ${numInput('amt', a.amt, 'style="width:110px;"')}</label></div>` : ''}
+      <label data-m="buy"${hid('buy')}>買回方式 <select data-f="mode">${BUY_MODES.map(([v, t])=>opt(v, t, bm)).join('')}</select></label>
+      <label data-m="pct"${hid('pct')}><span data-pct-label>${a.act === 'buy' ? '買回已賣出部位的' : '賣出可賣部位的'}</span> ${numInput('pct', a.pct, 'max="100" style="width:80px;"')} %</label>
+      <label data-m="amt"${hid('amt')}>金額 ${numInput('amt', a.amt, 'style="width:110px;"')} <select data-f="unit" aria-label="買回金額的幣別">${['USDT', 'USDC'].map(u=>opt(u, u, a.amt && !a.unit ? 'TWD' : a.unit || 'USDT')).join('')}${opt('TWD', 'NT$', a.amt && !a.unit ? 'TWD' : '')}</select></label>
+      <label data-m="cpct"${hid('cpct')}>可用穩定幣（USDT＋USDC）的 ${numInput('cpct', a.cpct, 'max="100" style="width:80px;"')} %</label></div>` : ''}
     <div class="alert-form"><input type="text" class="note-input" data-f="note" maxlength="${NOTE_MAX}" value="${esc(a.note || '')}" placeholder="備註：觸發時要做什麼，例：賣出可賣部分的 10%" aria-label="備註"></div>${end}</div>`;
-  const side = a.act || (a.kind === 'coin' && a.op === 'below' && !a.tpl ? 'buy' : 'sell'), p = alertPlanOf(a), cur = a.cur === 'TWD' ? 'TWD' : 'USD';
+  const side = a.act || (a.kind === 'coin' && a.op === 'below' && !a.tpl ? 'buy' : 'sell'), cur = a.cur === 'TWD' ? 'TWD' : 'USD';
   const px = a.hitPx && a.hitPx.usd > 0 && a.hitPx.twd > 0 ? a.hitPx : priceOf(lastPrices, a.coin), pfs = execPfs(a.coin);
+  const p = alertPlan(a, Object.assign(planCtx(a.coin), {twd: px.twd, usd: px.usd})), stb = defaultStable(a); // 數量用預帶的價格換算，兩個數字才對得起來
   return `<div class="al-form"><div class="alert-form"><label>動作 <select data-f="side">${opt('sell', '賣出', side)}${opt('buy', '買回', side)}</select></label>
       <label>價格 ${numInput('price', cleanNum(cur === 'USD' ? px.usd : px.twd, 'cost') || null)}</label><select data-f="cur" aria-label="幣別">${opt('USD', 'USD', cur)}${opt('TWD', 'TWD', cur)}</select>
       <label>數量 ${numInput('qty', p && p.qty > 0 ? cleanNum(p.qty) : null)} ${esc(coinSymbol(a.coin))}</label><label>日期 <input type="date" data-f="date" value="${localDateStr()}" max="${localDateStr()}"></label></div>
     <div class="alert-form">${pfs.length > 1 ? `<label>投資組合 <select data-f="pf">${pfs.map(x=>opt(x.id, x.name, pfs[0].id)).join('')}</select></label>` : ''}
-      <label>持有數量 <select data-f="pend"><option value="1">還沒更新（之後會記交易、匯入或同步）</option><option value="">已經是成交後的數量</option></select></label></div>
-    <div class="muted" style="font-size:13px;">預帶觸發當時的價格與建議數量，請改成實際成交的數字。這裡只留紀錄、用來重算後續階梯和估算獲利，不會新增交易或修改持倉；USD 用目前匯率換算台幣。</div>${end}</div>`;
+      <label>收到或付出 <select data-f="stb">${opt('tether', 'USDT', stb)}${opt('usd-coin', 'USDC', stb)}${opt('', '其他（不計入穩定幣）', stb)}</select></label>
+      <label>持有數量與穩定幣 <select data-f="pend"><option value="1">還沒更新（之後會記交易、匯入或同步）</option><option value="">已經是成交後的數量</option></select></label></div>
+    <div class="muted" style="font-size:13px;">預帶觸發當時的價格與建議數量，請改成實際成交的數字。這裡只留紀錄、用來重算後續階梯、可用穩定幣和估算獲利，不會新增交易或修改持倉；USD 用目前匯率換算台幣。</div>${end}</div>`;
 }
 const execPfs = id => { const h = portfolios.filter(p=>Number(p.holding[id]) > 0), c = portfolios.filter(p=>p.cryptos.includes(id)); return h.length ? h : c.length ? c : portfolios.slice(0, 1); };
 function readAlertForm(){
   const o = {}; document.querySelectorAll('#alert-list .al-form [data-f]').forEach(i=>{ o[i.dataset.f] = i.value; }); return o;
 }
-// 動作欄位 → {act, pct, amt}；格式不對回傳 {err}
-function readPlan(act, pct, amt){
+// 動作欄位 → {act, pct} 或 {act, amt, unit?} 或 {act, cpct}；格式不對回傳 {err}
+function readPlan({act, mode, pct, amt, unit, cpct}){
   const out = {}, has = v => v !== '' && v != null;
   if(!['sell', 'buy'].includes(act)) return out;
   out.act = act;
+  if(act === 'buy' && mode === 'amt'){
+    amt = Number(amt);
+    if(!(amt > 0) || !isFinite(amt)) return {err: '請輸入大於 0 的買回金額。'};
+    out.amt = amt; if(unit in CASH_UNIT) out.unit = unit; // 沒有 unit = 台幣金額
+    return out;
+  }
+  if(act === 'buy' && mode === 'cpct'){
+    cpct = Number(cpct);
+    if(!(cpct > 0 && cpct <= 100)) return {err: '可用穩定幣的百分比請輸入大於 0、最多 100 的數字。'};
+    out.cpct = cpct; return out;
+  }
   if(has(pct)){ pct = Number(pct); if(!(pct > 0 && pct <= 100)) return {err: '百分比請輸入大於 0、最多 100 的數字（可空白）。'}; out.pct = pct; }
-  if(act === 'buy' && has(amt)){ amt = Number(amt); if(!(amt > 0)) return {err: '買回金額請輸入大於 0 的數字（可空白）。'}; if(out.pct) return {err: '買回百分比和金額請擇一填寫。'}; out.amt = amt; }
   return out;
 }
 function setAlertPlan(a, plan, note){
-  for(const k of ['act', 'pct', 'amt', 'note']) delete a[k];
+  for(const k of ['act', 'pct', 'amt', 'unit', 'cpct', 'note']) delete a[k];
   Object.assign(a, plan);
   note = normalizeNote(note);
   if(note) a.note = note;
@@ -203,9 +256,12 @@ function recordExec(a, f){
   if(!/^\d{4}-\d{2}-\d{2}$/.test(f.date) || f.date > today) return '請選擇今天或更早的日期。';
   const c = planCtx(a.coin);
   if(side === 'sell' && f.pend && qty > (c.hold - c.floor) * (1 + 1e-9) && !confirm(qty > c.hold * (1 + 1e-9) ? '賣出數量超過目前持有的數量，確定要記錄嗎？' : '賣出數量超過可賣部位，會動到底倉，確定要記錄嗎？')) return '已取消，沒有記錄。';
+  const stb = CASH_IDS.includes(f.stb) && f.stb !== a.coin ? f.stb : '', spent = qty * (f.cur === 'USD' ? price : price / rate);
+  if(side === 'buy' && f.pend && stb && spent > (c.cash || 0) * (1 + 1e-9) && !confirm(`這筆花費約 ${fmtMoney(spent)} 美元，超過目前可用穩定幣（${M(fmtMoney(c.cash || 0))}），確定要記錄嗎？`)) return '已取消，沒有記錄。';
   const p = portfolios.find(x=>x.id === f.pf) || execPfs(a.coin)[0];
   const x = normalizeExec({id: newPfId(), aid: a.id, coin: a.coin, side, qty, twd: f.cur === 'USD' ? price * rate : price, usd: f.cur === 'USD' ? price : price / rate, cur: f.cur, date: f.date, at: Date.now(),
-    cost: side === 'sell' ? Number(p.cost[a.coin]) || null : null, pf: p.id, region: p.region, desc: alertDesc(a, a.tpl === 'cost'), pend: !!f.pend, base: totalQty(a.coin)});
+    cost: side === 'sell' ? Number(p.cost[a.coin]) || null : null, pf: p.id, region: p.region, desc: alertDesc(a, a.tpl === 'cost'), pend: !!f.pend, base: totalQty(a.coin),
+    stb, sPend: !!f.pend && !!stb, sBase: stb ? totalQty(stb) : 0});
   if(!x) return '資料不正確，請檢查數字。';
   execLog.push(x);
   saveExecs();
@@ -235,7 +291,7 @@ function onAlertPlanClick(act, a){
     const f = readAlertForm();
     let err = '';
     if(alertForm.mode === 'exec') err = recordExec(a, f);
-    else { const plan = readPlan(f.act, f.pct, f.amt); if(plan.err) err = plan.err; else { setAlertPlan(a, plan, f.note); savePriceAlerts(); } }
+    else { const plan = readPlan(f); if(plan.err) err = plan.err; else { setAlertPlan(a, plan, f.note); savePriceAlerts(); } }
     if(err){ document.querySelector('#alert-list .al-err').textContent = err; return; }
     alertForm = null;
   }
@@ -244,19 +300,23 @@ function onAlertPlanClick(act, a){
 
 /* ================= 新增提醒的動作與備註欄位 ================= */
 const alertFormCoin = () => { const t = $('alert-target').value; return t.startsWith('__') ? null : t; };
-function readNewPlan(){ return alertFormCoin() ? readPlan($('alert-act').value, $('alert-pct').value, $('alert-amt').value) : {}; }
-function clearNewPlan(){ for(const id of ['alert-note', 'alert-pct', 'alert-amt', 'alert-below']) $(id).value = ''; $('alert-act').value = ''; updatePlanFormUI(); }
+function readNewPlan(){ return alertFormCoin() ? readPlan({act: $('alert-act').value, mode: $('alert-mode').value, pct: $('alert-pct').value, amt: $('alert-amt').value, unit: $('alert-unit').value, cpct: $('alert-cpct').value}) : {}; }
+function clearNewPlan(){ for(const id of ['alert-note', 'alert-pct', 'alert-amt', 'alert-cpct', 'alert-below']) $(id).value = ''; $('alert-act').value = ''; $('alert-mode').value = 'pct'; $('alert-unit').value = 'USDT'; updatePlanFormUI(); }
 function updatePlanFormUI(){
   const coin = alertFormCoin(), act = coin ? $('alert-act').value : '', s = act === 'buy' ? soldStats(execLog, coin) : null;
   $('alert-act-row').hidden = !coin;
-  $('alert-pct-row').hidden = !act;
+  const mode = act === 'buy' ? $('alert-mode').value : act ? 'pct' : '';
+  $('alert-mode-row').hidden = act !== 'buy';
+  $('alert-pct-row').hidden = mode !== 'pct';
   $('alert-pct-label').textContent = act === 'buy' ? '買回已賣出部位的' : '賣出可賣部位的';
-  $('alert-amt-row').hidden = act !== 'buy';
+  $('alert-amt-row').hidden = mode !== 'amt';
+  $('alert-cpct-row').hidden = mode !== 'cpct';
   $('alert-days-row').hidden = !coin || $('alert-cur').value !== 'TRAIL';
   $('alert-below-row').hidden = !(s && s.avgUsd > 0 && ['USD', 'TWD'].includes($('alert-cur').value));
   if(s && s.avgUsd > 0) $('alert-below-avg').textContent = $('alert-cur').value === 'USD' ? usdText(s.avgUsd) : `NT$ ${fmtMoney(s.avgTwd)}`;
-  const plan = readNewPlan();
-  $('alert-plan-preview').textContent = plan.err ? '⚠ ' + plan.err : plan.act && coin ? planText(alertPlan(Object.assign({coin}, plan), planCtx(coin)), coinSymbol(coin), fmtTime(Date.now()), privacyOn) : '';
+  const plan = readNewPlan(), p = plan.act && coin ? alertPlan(Object.assign({coin}, plan), planCtx(coin)) : null;
+  $('alert-plan-preview').textContent = plan.err ? '⚠ ' + plan.err : p ? planText(p, coinSymbol(coin), fmtTime(Date.now()), privacyOn) : '';
+  $('alert-plan-preview').className = p && p.short ? 'warn' : 'muted';
 }
 function onAlertAct(){ if($('alert-act').value === 'buy' && $('alert-op').dataset.mode !== 'pct') $('alert-op').value = 'below'; updatePlanFormUI(); }
 // 「賣出均價下方 N%」換算成門檻價格
@@ -303,7 +363,9 @@ function renderPlanBoxes(){ renderFloors(); renderExecs(); updatePlanFormUI(); }
 /* ================= 初始化（initApp 呼叫） ================= */
 function initPlan(){
   $('alert-act').addEventListener('change', onAlertAct);
-  ['alert-pct', 'alert-amt'].forEach(id=>$(id).addEventListener('input', updatePlanFormUI));
+  ['alert-pct', 'alert-amt', 'alert-cpct'].forEach(id=>$(id).addEventListener('input', updatePlanFormUI));
+  ['alert-mode', 'alert-unit'].forEach(id=>$(id).addEventListener('change', updatePlanFormUI));
+  $('alert-list').addEventListener('change', e=>{ if(['act', 'mode'].includes(e.target.dataset.f)) syncEditForm(); });
   $('alert-below').addEventListener('input', onAlertBelow);
   $('floor-list').addEventListener('click', e=>{
     const id = e.target.dataset.floorDel;
@@ -312,7 +374,9 @@ function initPlan(){
   });
   $('pane-alerts').addEventListener('click', e=>{
     const s = e.target.dataset.settle, d = e.target.dataset.execDel;
-    if(s){ const x = execLog.find(y=>y.id === s); if(x){ delete x.pend; delete x.base; execLog.filter(y=>y.coin === x.coin && y.pend).forEach(y=>{ y.base = totalQty(x.coin); }); saveExecs(); renderAlerts(); } }
+    if(s){ const x = execLog.find(y=>y.id === s); if(x){ const had = x.pend, sHad = x.sPend; for(const k of ['pend', 'base', 'sPend', 'sBase']) delete x[k];
+      if(had) execLog.filter(y=>y.coin === x.coin && y.pend).forEach(y=>{ y.base = totalQty(x.coin); });
+      if(sHad) execLog.filter(y=>y.stb === x.stb && y.sPend).forEach(y=>{ y.sBase = totalQty(x.stb); }); saveExecs(); renderAlerts(); } }
     if(d && confirm('刪除這筆執行紀錄？對應的提醒會回到暫停狀態。')){ deleteExec(d); renderAlerts(); }
   });
   renderAlerts();

@@ -1296,6 +1296,8 @@ function normalizeAlert(a){
   if('note' in a){ a.note = normalizeNote(a.note); if(!a.note) delete a.note; }
   if('act' in a && !['sell', 'buy'].includes(a.act)) delete a.act;
   for(const k of ['pct', 'amt']) if(k in a){ a[k] = Number(a[k]); if(!(a[k] > 0) || !isFinite(a[k]) || (k === 'pct' && a[k] > 100)) delete a[k]; }
+  if('cpct' in a){ a.cpct = Number(a.cpct); if(!(a.cpct > 0 && a.cpct <= 100)) delete a.cpct; }
+  if('unit' in a && !(['USDT', 'USDC'].includes(a.unit) && a.amt > 0)) delete a.unit;
   if(a.kind === 'trail') a.days = Math.min(TRAIL_DAYS_MAX, Math.max(1, Math.round(Number(a.days)) || 90));
   return a;
 }
@@ -1316,6 +1318,8 @@ function makeFloor(mode, v, hold, at){
   if(mode !== 'pct') return {mode: 'qty', qty: v, at};
   return v <= 100 && hold > 0 ? {mode: 'pct', qty: +(hold * v / 100).toPrecision(12), pct: v, base: hold, at} : null;
 }
+const CASH_IDS = ['tether', 'usd-coin']; // 可用穩定幣：USDT、USDC，都視為 1 美元
+// stb = 收到（賣出）或付出（買回）的穩定幣，數量是 qty × usd；sPend／sBase 和 pend／base 相同，但記的是穩定幣那一邊
 // 執行紀錄：cost = 記錄當下的買入均價（台幣，null = 沒有均價）；pend = 持倉還沒反映這筆，base = 記錄當下的持倉數量
 function normalizeExec(x){
   if(!x || typeof x !== 'object' || !x.coin) return null;
@@ -1323,7 +1327,8 @@ function normalizeExec(x){
   if(!(qty > 0) || !(twd > 0) || !isFinite(qty) || !isFinite(twd) || !/^\d{4}-\d{2}-\d{2}$/.test(x.date)) return null;
   return {id: String(x.id), aid: x.aid ? String(x.aid) : '', coin: String(x.coin), side: x.side === 'buy' ? 'buy' : 'sell', qty, twd, usd: usd > 0 && isFinite(usd) ? usd : 0,
     cur: x.cur === 'USD' ? 'USD' : 'TWD', date: x.date, at: Number(x.at) || 0, cost: x.cost != null && cost > 0 && isFinite(cost) ? cost : null, pf: x.pf ? String(x.pf) : '',
-    region: x.region === 'domestic' ? 'domestic' : 'overseas', desc: String(x.desc || '').slice(0, 200), ...(x.pend ? {pend: true, base: Number(x.base) || 0} : {})};
+    region: x.region === 'domestic' ? 'domestic' : 'overseas', desc: String(x.desc || '').slice(0, 200), ...(x.pend ? {pend: true, base: Number(x.base) || 0} : {}),
+    ...(CASH_IDS.includes(x.stb) && usd > 0 && isFinite(usd) ? {stb: x.stb, ...(x.sPend ? {sPend: true, sBase: Number(x.sBase) || 0} : {})} : {})};
 }
 const execDelta = x => x.side === 'buy' ? x.qty : -x.qty;
 // 持倉數量已經反映了哪些執行紀錄（匯入交易、同步餘額或手動修改之後）：依序比對，容許 2% 差異（手續費）。回傳有沒有變動
@@ -1342,6 +1347,15 @@ function settleExecList(list, coin, raw){
   return false;
 }
 const pendingQty = (list, coin) => list.reduce((t, x)=>x.coin === coin && x.pend ? t + execDelta(x) : t, 0);
+// 穩定幣那一邊：賣出收到（+）、買回付出（−），對帳規則和幣的數量相同
+const stableDelta = x => x.side === 'buy' ? -x.qty * x.usd : x.qty * x.usd;
+const pendingStable = (list, id) => list.reduce((t, x)=>x.stb === id && x.sPend ? t + stableDelta(x) : t, 0);
+function settleStableList(list, id, raw){
+  const src = list.filter(x=>x.stb === id && x.sPend), legs = src.map(x=>({coin: id, side: x.side === 'buy' ? 'sell' : 'buy', qty: x.qty * x.usd, pend: true, base: x.sBase}));
+  if(!settleExecList(legs, id, raw)) return false;
+  src.forEach((x, i)=>{ if(legs[i].pend) x.sBase = legs[i].base; else { delete x.sPend; delete x.sBase; } });
+  return true;
+}
 // 已賣出、還沒買回的數量與賣出均價
 function soldStats(list, coin){
   let q = 0, usd = 0, twd = 0, back = 0;
@@ -1361,7 +1375,9 @@ function execYear(list, year, regionOf = x=>x.region){
   return r;
 }
 // 提醒的動作換算成數量。hold 已扣掉還沒反映的執行紀錄；沒有動作回傳 null
-function alertPlan(a, {hold = 0, floor = 0, sold = 0, twd = 0} = {}){
+// 買回：pct = 已賣出數量的 %；amt + unit = 花多少 USDT／USDC（視為等值美元）；cpct = 可用穩定幣的 %；amt 沒有 unit = 台幣金額（舊格式）
+// cash = 可用穩定幣（USDT＋USDC），null = 不知道；超過時 short，數量以餘額為上限
+function alertPlan(a, {hold = 0, floor = 0, sold = 0, twd = 0, usd = 0, cash = null} = {}){
   if(!a || !a.coin || !['sell', 'buy'].includes(a.act)) return null;
   const q = v => +v.toPrecision(12);
   if(a.act === 'sell'){
@@ -1369,7 +1385,15 @@ function alertPlan(a, {hold = 0, floor = 0, sold = 0, twd = 0} = {}){
     if(avail <= Math.max(hold, floor) * 1e-9) return {act: 'sell', atFloor: true, hold, floor, avail: 0, qty: 0};
     return {act: 'sell', hold, floor, avail: q(avail), pct: a.pct || null, qty: a.pct > 0 ? q(avail * a.pct / 100) : null};
   }
-  if(a.pct > 0) return {act: 'buy', pct: a.pct, sold, none: !(sold > 0), qty: sold > 0 ? q(sold * a.pct / 100) : 0};
+  const have = Math.max(0, Number(cash) || 0), over = v => v > have * (1 + 1e-9);
+  if(a.pct > 0){
+    const full = sold > 0 ? q(sold * a.pct / 100) : 0, p = {act: 'buy', pct: a.pct, sold, none: !(sold > 0), qty: full};
+    return cash !== null && usd > 0 && over(full * usd) ? Object.assign(p, {short: true, need: q(full * usd), cash: have, qty: q(have / usd)}) : p;
+  }
+  if(a.cpct > 0 || (a.amt > 0 && a.unit)){
+    const need = a.cpct > 0 ? q(have * a.cpct / 100) : a.amt, short = !(have > 0) || over(need);
+    return {act: 'buy', cpct: a.cpct || null, need, unit: a.unit || 'USDT', cash: have, short, px: usd, qty: usd > 0 ? q((short ? have : need) / usd) : null};
+  }
   return {act: 'buy', amt: a.amt || null, qty: a.amt > 0 && twd > 0 ? q(a.amt / twd) : null};
 }
 // 動作的說明文字；Worker 有同樣的一份，改的時候兩邊要一起改（測試會比對）。at = 計算時間的文字，hide = 隱藏數量與金額
@@ -1381,6 +1405,13 @@ function planText(p, sym, at, hide = false){
     const tail = `可賣 ${n(p.avail)}、底倉 ${n(p.floor)}；依持倉計算於 ${at}`;
     return p.pct ? `賣出可賣部位的 ${p.pct}% ≈ ${n(p.qty)} ${sym}（${tail}）` : `賣出（未設定百分比；${tail}）`;
   }
+  const most = p.short ? `⚠ 可用穩定幣只有 ${n(p.cash)}，金額不足${p.qty > 0 ? `，最多買 ${n(p.qty)} ${sym}` : ''}（計算於 ${at}）` : '';
+  if(p.unit){
+    if(!(p.cash > 0)) return `${p.cpct ? `用可用穩定幣的 ${p.cpct}% 買回` : `買回 ${n(p.need)} ${p.unit}`}：⚠ 目前沒有可用穩定幣（USDT＋USDC），無法買回（計算於 ${at}）`;
+    const what = p.cpct ? `用可用穩定幣的 ${p.cpct}% 買回：${n(p.need)} ${p.unit}` : `買回 ${n(p.need)} ${p.unit}`;
+    return p.short ? `${what}：${most}` : `${what}${p.qty === null ? '' : ` ≈ ${n(p.qty)} ${sym}`}（${p.px > 0 ? `以 US$ ${Number(p.px).toLocaleString('en-US', {maximumFractionDigits: 8})} 計算，` : ''}可用穩定幣 ${n(p.cash)}；計算於 ${at}）`;
+  }
+  if(p.short) return `買回已賣出部位的 ${p.pct}%，約需 ${n(p.need)} USDT：${most}`;
   if(p.pct) return p.none ? `買回已賣出部位的 ${p.pct}%：目前沒有還沒買回的賣出紀錄` : `買回已賣出部位的 ${p.pct}% ≈ ${n(p.qty)} ${sym}（尚未買回 ${n(p.sold)}；計算於 ${at}）`;
   if(p.amt) return `買回 NT$ ${n(p.amt)}${p.qty === null ? '' : ` ≈ ${n(p.qty)} ${sym}`}（依市價計算於 ${at}）`;
   return '買回（未設定百分比或金額）';

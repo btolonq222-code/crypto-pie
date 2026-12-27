@@ -21,7 +21,7 @@
   </script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3"></script>
   <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-datalabels@2.2.0"></script>
-  <link rel="stylesheet" href="app.css?v=11">
+  <link rel="stylesheet" href="app.css?v=12">
 </head>
 <body>
   <div class="container">
@@ -465,8 +465,10 @@
         </div>
         <div class="alert-form">
           <label id="alert-act-row">觸發時 <select id="alert-act"><option value="">只提醒</option><option value="sell">賣出</option><option value="buy">買回</option></select></label>
+          <label id="alert-mode-row" hidden>買回方式 <select id="alert-mode"><option value="pct">以百分比買回（已賣出數量的 %）</option><option value="amt">以金額買回</option><option value="cpct">以金額買回（可用穩定幣的 %）</option></select></label>
           <label id="alert-pct-row" hidden><span id="alert-pct-label">賣出可賣部位的</span> <input type="number" id="alert-pct" min="0" max="100" step="any" placeholder="選填" style="width:80px;"> %</label>
-          <label id="alert-amt-row" hidden>或金額 NT$ <input type="number" id="alert-amt" min="0" step="any" placeholder="選填" style="width:110px;"></label>
+          <label id="alert-amt-row" hidden>金額 <input type="number" id="alert-amt" min="0" step="any" placeholder="例如 25000" style="width:110px;"> <select id="alert-unit" aria-label="買回金額的幣別"><option value="USDT">USDT</option><option value="USDC">USDC</option><option value="TWD">NT$</option></select></label>
+          <label id="alert-cpct-row" hidden>可用穩定幣（USDT＋USDC）的 <input type="number" id="alert-cpct" min="0" max="100" step="any" placeholder="例如 25" style="width:80px;"> %</label>
           <label id="alert-below-row" hidden>門檻設在賣出均價（<span id="alert-below-avg"></span>）下方 <input type="number" id="alert-below" min="0" max="99" step="any" placeholder="例如 30" style="width:90px;"> %</label>
           <input type="text" class="note-input" id="alert-note" maxlength="200" placeholder="備註（選填）：觸發時要做什麼，例：賣出可賣部分的 10%" aria-label="備註">
           <button class="btn" onclick="addPriceAlert()">新增提醒</button>
@@ -677,7 +679,7 @@
     })();
     // 讀完 IndexedDB 再依序載入 calc.js（計算核心）與 app.js（主程式）；
     // 資料已經搬進 IndexedDB 卻打不開時，停下來提示，不要用空資料啟動
-    const APP_VER = '11'; // 改了任何 .js / app.css 時一起調高，避免瀏覽器快取到舊檔
+    const APP_VER = '12'; // 改了任何 .js / app.css 時一起調高，避免瀏覽器快取到舊檔
     // 依序載入：calc.js（計算核心）→ app.js（主程式）→ 各功能檔；全部載入後才啟動 initApp
     const APP_FILES = ['calc.js', 'app.js', 'import.js', 'tx-tools.js', 'analysis.js', 'overview.js', 'insight.js', 'kline.js', 'plan.js'];
     // 可選：載入失敗（網路或防毒軟體誤判攔截）時照常啟動，只有帳戶同步不能用
