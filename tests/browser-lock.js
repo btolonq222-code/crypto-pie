@@ -128,13 +128,8 @@ runSuite(async ({ORIGIN, send, ev, navigate, check, assert, eqv, sleep})=>{
     eqv(await state(), before);
     assert((await ev(`document.getElementById('kpi-grid').textContent`)).includes('NT$'));
   });
-  await check('生物辨識失敗：說明原因，仍可用密碼', async ()=>{
-    await send('WebAuthn.setUserVerified', {authenticatorId: authId, isUserVerified: false});
-    await ev(`void lockNow()`); await sleep(300); await gate();
-    await click('#lock-bio'); assert(await waitFor(`document.getElementById('lock-msg').textContent.includes('改用解鎖密碼')`, 65000));
-    await send('WebAuthn.setUserVerified', {authenticatorId: authId, isUserVerified: true});
-  });
   await check('錯誤密碼：不解鎖，第 3 次起要等，重新整理也不能跳過；等完可以用正確密碼解鎖', async ()=>{
+    await ev(`void lockNow()`); await sleep(300); await gate();
     for(let i = 1; i <= 3; i++){ await unlock('wrong-pass-' + i); assert(await waitFor(`JSON.parse(localStorage.lock_fail || '{}').n === ${i}`)); await waitFor(`document.getElementById('lock-pass').value === ''`); }
     assert(await waitFor(`/請等 \\d+ 秒/.test(document.getElementById('lock-msg').textContent)`)); eqv(await ev(`[document.getElementById('lock-submit').disabled, typeof portfolios]`), [true, 'undefined']);
     await ev(`localStorage.setItem('lock_fail', JSON.stringify({n: 4, until: Date.now() + 10000}))`); // 第 4 次：等 10 秒，讓慢的機器也來得及檢查
@@ -171,7 +166,7 @@ runSuite(async ({ORIGIN, send, ev, navigate, check, assert, eqv, sleep})=>{
     await ev(`(()=>{ sessionStorage.w = '[]'; priceAlerts[0].value = 91000; savePriceAlerts(); onLockButton(); })()`);
     await sleep(300); await gate();
     const sent = await ev(`sessionStorage.w`); assert(sent.includes('config') && sent.includes('91000'), '上鎖前沒有送出提醒：' + sent.slice(0, 200));
-    await unlock(); await ready(); // 前面的失敗測試把虛擬驗證器的重試次數用完了，這裡用密碼
+    await click('#lock-bio'); await ready();
     await ev(`(()=>{ priceAlerts[0].value = 90000; savePriceAlerts(); })()`);
     const st = await ev(`testWorker().then(()=>document.getElementById('worker-status').textContent)`); assert(st.includes('Telegram 已送出'), st);
     await ev(`testPush()`); assert((await ev(`sessionStorage.tg || ''`)).includes('chat_id=42'), 'Telegram 測試訊息');
@@ -237,6 +232,13 @@ runSuite(async ({ORIGIN, send, ev, navigate, check, assert, eqv, sleep})=>{
     await ev(`void lockNow()`); await sleep(300); await gate(); assert(await ev(`document.documentElement.scrollWidth <= innerWidth`)); await shot('mobile-gate');
     await click('#lock-forgot'); assert(await ev(`document.querySelector('dialog[open]').checkVisibility({visibilityProperty: true})`), '忘記密碼視窗看不到'); await shot('mobile-forgot'); await cancel();
     await click('#lock-bio'); await ready(); await ev(`toggleTheme()`); await size(1200, 900);
+  });
+  // 會用完虛擬驗證器的重試次數，所以放在最後一個需要生物辨識的測試之後
+  await check('生物辨識失敗：說明原因，仍可用密碼', async ()=>{
+    await send('WebAuthn.setUserVerified', {authenticatorId: authId, isUserVerified: false});
+    await ev(`void lockNow()`); await sleep(300); await gate();
+    await click('#lock-bio'); assert(await waitFor(`document.getElementById('lock-msg').textContent.includes('改用解鎖密碼')`, 65000));
+    await unlock('294716'); await ready();
   });
   await check('停用要輸入正確密碼；停用後資料完整回到原本的位置', async ()=>{
     await ev(`toggleSettings(true)`); await click('#lock-on'); assert(await dlgTitle('停用')); await fill('dialog[open] [name=cur]', 'wrong'); await ok();
