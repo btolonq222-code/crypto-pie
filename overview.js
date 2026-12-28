@@ -412,7 +412,7 @@ function renderSyncOverview(){
     pl ? `上次推播：${fmtTime(pl.ts)}（${esc(pl.ch)}，${pl.ok === false ? `<span class="warn">失敗：${esc(pl.msg || '')}</span>` : pl.ok ? '已送達' : '已送出，瀏覽器無法確認是否送達'}）` : chs.length ? '網頁還沒有推播過' : '-', !chs.length ? 'off' : pl && pl.ok === false ? 'bad' : 'ok']);
   const we = workerCfg.err || workerCfg.pullErr || workerCfg.lastError;
   full.push(['Worker', !workerOn() ? '<span class="muted">尚未設定（網頁關掉時不會檢查提醒）</span>' : `${workerCfg.ok ? '已啟用，每 5 分鐘在背景檢查' : '<span class="warn">還沒同步成功</span>'}${workerCfg.ok && !(workerCfg.v >= 2) ? '<br><span class="warn">Worker 是舊版：不支援「穩定幣占比」提醒（改由網頁檢查），更新方式見 README</span>' : ''}`,
-    workerOn() ? `上次檢查：${workerCfg.lastRun ? `${fmtTime(workerCfg.lastRun)}（最多每小時回報一次）` : '還沒有紀錄'}${we ? `<br><span class="warn">⚠ ${esc(we)}</span>` : ''}` : '-', !workerOn() ? 'off' : !workerCfg.ok || we ? 'bad' : 'ok']);
+    workerOn() ? `上次同步設定：${when(workerCfg.lastPush)}<br>上次檢查：${workerCfg.lastRun ? `${fmtTime(workerCfg.lastRun)}（最多每小時回報一次）` : '還沒有紀錄'}${we ? `<br><span class="warn">⚠ ${esc(we)}</span>` : ''}` : '-', !workerOn() ? 'off' : !workerCfg.ok || we ? 'bad' : 'ok']);
   const snap = (loadJSON('pf_snapshots', []) || [])[0], bk = loadJSON('last_backup', null);
   const common = rows.length;
   rows.push(['本機還原點', '存在這個瀏覽器裡', `最近一份：${snap ? `${fmtTime(snap.ts)}（${esc(snap.reason)}）` : '還沒有'}`, snap ? 'ok' : 'wait']);

@@ -1318,6 +1318,19 @@ function makeFloor(mode, v, hold, at){
   if(mode !== 'pct') return {mode: 'qty', qty: v, at};
   return v <= 100 && hold > 0 ? {mode: 'pct', qty: +(hold * v / 100).toPrecision(12), pct: v, base: hold, at} : null;
 }
+// 編輯底倉：檢查輸入（字串）並換算；回傳 {f, left} 或 {err}。err：empty 空白或非數字、neg 負數、zero、pct 超過 100、nohold 沒有持倉、over 超過持倉
+function floorEdit(mode, raw, hold, at){
+  const s = String(raw == null ? '' : raw).trim(), v = Number(s);
+  if(!s || !isFinite(v)) return {err: 'empty'};
+  if(v < 0) return {err: 'neg'};
+  if(v === 0) return {err: 'zero'};
+  if(mode === 'pct' && v > 100) return {err: 'pct'};
+  if(!(hold > 0)) return {err: 'nohold'};
+  const f = makeFloor(mode, v, hold, at);
+  if(!f) return {err: 'zero'};
+  if(f.qty > hold * (1 + 1e-9)) return {err: 'over'};
+  return {f, left: Math.max(0, +(hold - f.qty).toPrecision(12))};
+}
 const CASH_IDS = ['tether', 'usd-coin']; // 可用穩定幣：USDT、USDC，都視為 1 美元
 // stb = 收到（賣出）或付出（買回）的穩定幣，數量是 qty × usd；sPend／sBase 和 pend／base 相同，但記的是穩定幣那一邊
 // 執行紀錄：cost = 記錄當下的買入均價（台幣，null = 沒有均價）；pend = 持倉還沒反映這筆，base = 記錄當下的持倉數量

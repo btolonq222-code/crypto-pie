@@ -33,6 +33,10 @@ jobs:
         run: node tests/browser-plan.js
         env:
           BROWSER: /usr/bin/google-chrome
+      - name: 瀏覽器測試：編輯底倉（離線）
+        run: node tests/browser-floor.js
+        env:
+          BROWSER: /usr/bin/google-chrome
       - name: 瀏覽器測試：提醒按幣種折疊（離線）
         run: node tests/browser-alerts.js
         env:

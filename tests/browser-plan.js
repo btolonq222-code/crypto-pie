@@ -124,7 +124,7 @@ runSuite(async ({ORIGIN, send, ev, navigate, check, assert, eqv, sleep})=>{
   await check('刪除測試提醒、執行紀錄與底倉後，原本的資料完好', async ()=>{
     await ev(`[portfolios[0].cryptos, portfolios[0].holding, execLog] = JSON.parse(__keep); renderAlerts()`);
     for(const id of await ev(`priceAlerts.map(x=>x.id).filter(x=>x !== 'old')`)) await act(id, 'del');
-    await ev(`document.querySelectorAll('[data-exec-del]').forEach(x=>x.click()); document.querySelector('[data-floor-del]').click()`);
+    await ev(`document.querySelectorAll('[data-exec-del]').forEach(x=>x.click()); document.querySelector('[data-floor-act="del"]').click(); document.querySelector('dialog [data-i="0"]').click()`); await sleep(100);
     eqv(await ev(`[floors, execLog]`), [{}, []]);
     await navigate(ORIGIN + '/index.html');
     const now = await ev(`[portfolios[0].holding, portfolios[0].cost, priceAlerts]`), was = [JSON.parse(before[0])[0].holding, JSON.parse(before[0])[0].cost, JSON.parse(before[1])];

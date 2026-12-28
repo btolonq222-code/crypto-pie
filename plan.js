@@ -10,7 +10,7 @@ function saveExecs(){ saveJSON('exec_log', execLog); markLocalChange(); }
 function applyPlanBackup(data){
   if(data.floors && typeof data.floors === 'object'){ floors = normalizeFloors(data.floors); saveJSON('coin_floors', floors); }
   if(Array.isArray(data.exec_log)){ execLog = data.exec_log.map(normalizeExec).filter(Boolean); saveJSON('exec_log', execLog); }
-  alertForm = null;
+  alertForm = null; floorForm = null;
 }
 // 持倉已經反映的執行紀錄（匯入、同步或手動改數量之後）不再另外扣
 function settleExecs(){
@@ -391,11 +391,94 @@ function renderFloors(){
   const sel = $('floor-coin'), prev = sel.value, ids = [...new Set([...allCoinIds(), ...Object.keys(floors)])];
   setHtml(sel, ids.map(id=>`<option value="${esc(id)}">${esc(coinSymbol(id))}</option>`).join(''));
   if(ids.includes(prev)) sel.value = prev;
-  setHtml($('floor-list'), Object.entries(floors).map(([id, f])=>{
-    const s = esc(coinSymbol(id)), h = effHold(id), left = Math.max(0, +(h - f.qty).toPrecision(12));
-    return `<div class="alert-item"><div><b>${s}</b> 底倉 ${M(fmtQty(f.qty))}${f.mode === 'pct' ? `<span class="muted">（${fmtTime(f.at)} 設定：當時持倉 ${M(fmtQty(f.base))} 的 ${f.pct}%，固定不變）</span>` : ''}<br>
+  if(floorForm && !floors[floorForm.id]) floorForm = null;
+  const list = $('floor-list'), keys = Object.keys(floors);
+  if(!keys.length){ setHtml(list, '<div class="muted" style="font-size:13px;">還沒有設定底倉：全部持倉都算可賣部位。</div>'); return; }
+  // 每列各自更新：編輯中的那一列內容不變就不重畫，刷新價格或持倉時輸入不會被清掉
+  if(list._html){ list.innerHTML = ''; list._html = null; }
+  for(const el of [...list.children]) if(!floors[el.dataset.floor]) el.remove();
+  for(const id of keys){
+    let el = floorRow(id);
+    if(!el){ el = document.createElement('div'); el.dataset.floor = id; list.appendChild(el); }
+    setHtml(el, floorForm && floorForm.id === id ? floorFormHtml() : floorRowHtml(id));
+  }
+  if(floorForm) previewFloor();
+}
+let floorForm = null; // 編輯中的底倉 {id, mode, value}：開啟當時的值
+const floorRow = id => [...$('floor-list').children].find(e=>e.dataset.floor === id);
+function floorRowHtml(id){
+  const f = floors[id], h = effHold(id), left = Math.max(0, +(h - f.qty).toPrecision(12)), s = esc(coinSymbol(id));
+  return `<div class="alert-item"><div><b>${s}</b> 底倉 ${M(fmtQty(f.qty))}${f.mode === 'pct' ? `<span class="muted">（${fmtTime(f.at)} 設定：當時持倉 ${M(fmtQty(f.base))} 的 ${f.pct}%，固定不變）</span>` : ''}<br>
       <span class="${left > 0 ? 'muted' : 'warn'}" style="font-size:13px;">目前持倉 ${M(fmtQty(h))}，${left > 0 ? `可賣 ${M(fmtQty(left))}` : '已達底倉，不再賣出'}</span></div>
-      <div class="actions"><button class="btn danger" data-floor-del="${esc(id)}">刪除</button></div></div>`; }).join('') || '<div class="muted" style="font-size:13px;">還沒有設定底倉：全部持倉都算可賣部位。</div>');
+      <div class="actions"><button class="btn soft" data-floor-act="edit" aria-label="編輯 ${s} 底倉">編輯</button><button class="btn danger" data-floor-act="del" aria-label="刪除 ${s} 底倉">刪除</button></div></div>`;
+}
+// 隱藏金額時不把原本的數量帶進輸入框
+function floorFormHtml(){
+  const {id, mode, value} = floorForm, s = esc(coinSymbol(id)), hide = privacyOn && mode === 'qty';
+  return `<div class="floor-form"><b>編輯 ${s} 底倉</b>
+    <div class="alert-form"><select data-fl="mode" aria-label="${s} 底倉設定方式"><option value="qty"${mode === 'qty' ? ' selected' : ''}>固定數量</option><option value="pct"${mode === 'pct' ? ' selected' : ''}>目前持倉的 %</option></select>
+      <input type="number" inputmode="decimal" min="0" step="any" data-fl="value" value="${hide ? '' : esc(value)}" placeholder="${hide ? '已隱藏，請輸入新數值' : ''}" aria-label="${s} 底倉數值"></div>
+    <div class="floor-msg" role="status" aria-live="polite"></div>
+    <div class="alert-form"><button class="btn" data-floor-act="save">儲存</button><button class="btn soft" data-floor-act="cancel">取消</button></div></div>`;
+}
+const floorField = k => floorRow(floorForm.id).querySelector(`[data-fl="${k}"]`);
+const readFloorForm = () => floorEdit(floorField('mode').value, floorField('value').value, effHold(floorForm.id), Date.now());
+function floorErrText(err, id){
+  const max = `${M(effHold(id).toLocaleString('en-US', {maximumSignificantDigits: 12}))} ${coinSymbol(id)}`;
+  return {empty: `請輸入數字，不能空白（最多 ${max}）。`, neg: '底倉不能是負數。', zero: '底倉要大於 0；不想留底倉請取消編輯後按「刪除」。', pct: '百分比最多 100。',
+    nohold: '這個幣目前沒有持倉，無法修改底倉；原本的設定會保留。', over: `底倉不能超過目前持倉，最多可設 ${max}。`}[err];
+}
+function floorMsg(text, warn){ const m = floorRow(floorForm.id).querySelector('.floor-msg'); if(m.textContent !== text) m.textContent = text; m.classList.toggle('warn', !!warn); }
+function previewFloor(){
+  const id = floorForm.id, r = readFloorForm();
+  if(r.err) floorMsg('⚠ ' + floorErrText(r.err, id), true);
+  else floorMsg(`新底倉 ${M(fmtQty(r.f.qty))} ${coinSymbol(id)}（原本 ${M(fmtQty(floors[id].qty))}）→ 可賣 ${M(fmtQty(r.left))}（持倉 ${M(fmtQty(effHold(id)))} − 底倉 ${M(fmtQty(r.f.qty))}）`, false);
+}
+// 切換方式時把目前的數值換算過去，避免 40% 變成 40 顆
+function switchFloorMode(){
+  const mode = floorField('mode').value, i = floorField('value'), h = effHold(floorForm.id), v = Number(i.value);
+  if(i.value !== '' && h > 0 && v > 0) i.value = mode === 'pct' ? cleanNum(v / h * 100) : +(h * v / 100).toPrecision(12);
+  previewFloor();
+}
+function openFloorForm(id){
+  const f = floors[id];
+  settleExecs();
+  floorForm = {id, mode: f.mode, value: f.mode === 'pct' ? f.pct : f.qty};
+  renderFloors();
+  const i = floorField('value'); i.focus(); i.select();
+}
+function closeFloorForm(){
+  const id = floorForm.id;
+  floorForm = null;
+  renderFloors();
+  const b = floorRow(id) && floorRow(id).querySelector('[data-floor-act="edit"]');
+  if(b) b.focus({preventScroll: true});
+}
+function saveFloorEdit(){
+  settleExecs();
+  const id = floorForm.id, old = floors[id], r = readFloorForm();
+  if(r.err){ floorMsg('⚠ ' + floorErrText(r.err, id), true); floorField('value').focus(); return; }
+  const same = r.f.mode === old.mode && r.f.qty === old.qty && r.f.pct === old.pct;
+  if(!same){ floors[id] = r.f; saveFloors(); }
+  closeFloorForm();
+  $('floor-status').textContent = same ? `${coinSymbol(id)} 底倉沒有變更。` : `已更新 ${coinSymbol(id)} 底倉：${M(fmtQty(old.qty))} → ${M(fmtQty(r.f.qty))}，可賣 ${M(fmtQty(r.left))}。${workerOn() ? '幾秒後自動同步到背景提醒。' : ''}`;
+  if(!same) renderAlertsKeep();
+}
+function askDeleteFloor(id){
+  const s = coinSymbol(id), h = effHold(id), left = Math.max(0, +(h - floors[id].qty).toPrecision(12));
+  const del = () => { delete floors[id]; saveFloors(); $('floor-status').textContent = `已刪除 ${s} 的底倉設定。`; renderAlertsKeep(); };
+  const text = `刪除後，可賣部位會從 ${M(fmtQty(left))} 變成全部持倉 ${M(fmtQty(h))} ${s}，提醒的賣出數量也會跟著變大。持倉、提醒與執行紀錄不會被刪除。`;
+  if(lockReady()) pageDialog({title: `刪除 ${s} 的底倉？`, danger: true, body: `<p>${esc(text)}</p>`, actions: [{text: '刪除底倉', cls: 'danger', run: del}]});
+  else if(confirm(text)) del(); // lock.js 沒載入時沒有頁內對話框
+}
+// 底倉改了要馬上重算清單；提醒的編輯／執行表單開著時，保留已經改過的欄位
+function renderAlertsKeep(){
+  if(!alertForm){ renderAlerts(); return; }
+  const def = i => i.tagName === 'SELECT' ? ([...i.options].find(o=>o.defaultSelected) || i.options[0] || {}).value : i.defaultValue;
+  const fields = () => [...document.querySelectorAll('#alert-list .al-form [data-f]')], kept = fields().filter(i=>i.value !== def(i)).map(i=>[i.dataset.f, i.value]);
+  renderAlerts(true);
+  for(const [k, v] of kept){ const i = fields().find(x=>x.dataset.f === k); if(i) i.value = v; }
+  syncEditForm();
 }
 function saveFloorForm(){
   const id = $('floor-coin').value, mode = $('floor-mode').value, v = parseFloat($('floor-value').value), st = $('floor-status');
@@ -405,10 +488,11 @@ function saveFloorForm(){
   const f = makeFloor(mode, v, effHold(id), Date.now());
   if(!f){ st.textContent = mode === 'pct' ? '⚠ 請輸入大於 0、最多 100 的百分比。' : '⚠ 請輸入大於 0 的數量。'; return; }
   floors[id] = f;
+  if(floorForm && floorForm.id === id) floorForm = null;
   saveFloors();
   $('floor-value').value = '';
   st.textContent = `已設定 ${coinSymbol(id)} 底倉 ${M(fmtQty(f.qty))}。`;
-  renderAlerts();
+  renderAlertsKeep();
 }
 function renderExecs(){
   const t = execTax(), box = $('exec-summary'), txt = execTaxText(t, privacyOn);
@@ -429,9 +513,17 @@ function initPlan(){
   $('alert-list').addEventListener('change', e=>{ if(['act', 'mode'].includes(e.target.dataset.f)) syncEditForm(); });
   $('alert-below').addEventListener('input', onAlertBelow);
   $('floor-list').addEventListener('click', e=>{
-    const id = e.target.dataset.floorDel;
-    if(!id || !confirm(`刪除 ${coinSymbol(id)} 的底倉設定？之後全部持倉都算可賣部位。`)) return;
-    delete floors[id]; saveFloors(); $('floor-status').textContent = `已刪除 ${coinSymbol(id)} 的底倉設定。`; renderAlerts();
+    const act = e.target.dataset.floorAct;
+    if(act === 'save') saveFloorEdit();
+    else if(act === 'cancel') closeFloorForm();
+    else if(act){ const id = e.target.closest('[data-floor]').dataset.floor; if(act === 'edit') openFloorForm(id); else askDeleteFloor(id); }
+  });
+  $('floor-list').addEventListener('input', e=>{ if(e.target.dataset.fl === 'value') previewFloor(); });
+  $('floor-list').addEventListener('change', e=>{ if(e.target.dataset.fl === 'mode') switchFloorMode(); });
+  $('floor-list').addEventListener('keydown', e=>{
+    if(!floorForm || e.isComposing) return;
+    if(e.key === 'Enter' && e.target.dataset.fl === 'value'){ e.preventDefault(); saveFloorEdit(); }
+    if(e.key === 'Escape'){ e.preventDefault(); closeFloorForm(); }
   });
   $('pane-alerts').addEventListener('click', e=>{
     const s = e.target.dataset.settle, d = e.target.dataset.execDel;

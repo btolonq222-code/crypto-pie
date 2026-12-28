@@ -177,6 +177,10 @@ body.privacy input.money:not(:focus), body.privacy-pct input[data-field="target"
 .state-chip { display:inline-block; font-size:12px; font-weight:600; padding:0 7px; border-radius:8px; border:1px solid currentColor; white-space:nowrap; color: var(--accent); }
 .state-chip.hit { background: var(--warn); border-color: var(--warn); color: var(--card); }
 .state-chip.done { color: var(--mark-ev); } .state-chip.off { color: var(--muted); border-style:dashed; }
+/* 編輯底倉 */
+.floor-form { margin:6px 0; padding:10px 12px; border:1px solid var(--accent); border-radius:10px; background: var(--card); }
+.floor-form .alert-form { margin:8px 0 0; } .floor-form input { width:180px; }
+.floor-msg { font-size:13px; margin-top:6px; min-height:1.6em; overflow-wrap:anywhere; }
 /* 提醒按幣種折疊 */
 .section-box code { overflow-wrap:anywhere; }
 .al-g-tools { display:flex; gap:6px; justify-content:flex-end; margin:8px 0; }
@@ -337,5 +341,6 @@ th.sortable:focus-visible, th .sortable:focus-visible { outline-offset:-2px; }
   .btn { min-height:36px; }
   .alert-item:has(.al-main) { flex-direction:column; align-items:stretch; }
   .alert-form input.note-input { flex-basis:100%; }
+  .floor-form .alert-form > * { flex:1 1 100%; width:100%; min-height:44px; } .floor-form .alert-form > .btn { flex:1 1 40%; }
   .tabs button { padding:10px 12px; }
 }

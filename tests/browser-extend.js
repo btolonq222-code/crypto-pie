@@ -120,7 +120,7 @@ runSuite(async ({ORIGIN, send, ev, navigate, waitFor, check, assert, eqv, sleep,
     await set('dca-coin', 'usd-coin'); await set('dca-amt', '1000'); await set('dca-freq', 'week'); await set('dca-wd', '1');
     assert((await text('dca-preview')).includes('每週一') && (await text('dca-preview')).includes('平均每月約 NT$ 4,348'), await text('dca-preview'));
     eqv(await ev(`['dca-day-wrap', 'dca-wd', 'dca-every-wrap'].map(i=>document.getElementById(i).hidden)`), [true, false, true]);
-    await ev(`(()=>{ const d = new Date(); d.setDate(d.getDate() - 21); document.getElementById('dca-start').value = localDateStr(d); addDcaPlan(); })()`);
+    await ev(`(()=>{ const d = new Date(); d.setDate(d.getDate() - 20); /* 含今天共 21 天：不論今天星期幾都剛好 3 個週一 */ document.getElementById('dca-start').value = localDateStr(d); addDcaPlan(); })()`);
     const p = await ev(`JSON.parse(JSON.stringify(dcaPlans.at(-1)))`); eqv([p.freq, p.wd, p.every, p.coin], ['week', 1, 1, 'usd-coin']);
     assert(/漏掉 2 期/.test(await text('dca-list')) && /到期，還沒記錄/.test(await text('dca-list')), await text('dca-list'));
     await set('dca-freq', 'month'); await set('dca-day', '6、16、31'); assert((await text('dca-preview')).includes('每月 6、16、31 號'));

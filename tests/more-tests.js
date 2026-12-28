@@ -881,6 +881,10 @@ module.exports = ({test, section, run, eq, near, ok, setPortfolio})=>{
     run(`priceAlerts[0].active = false; floors.bitcoin.qty = 1`); eq(t(), ['下一階 ≤ US$ 50,000（距現價 -50.00%）　🟢\u00a0買回 2,500 USDT', '還剩可賣 0 BTC（已達底倉）｜可用穩定幣 5,000']);
     run(`privacyOn = true; priceAlerts[1].tpl = 'cost'`); ok(!/50,?000|2,500|5,000|50\.00/.test(t().join()), t().join()); run(`privacyOn = false`); done();
   });
+  test('編輯底倉的檢查：空白、負數、超過持倉、比例換算', ()=>{
+    eq(run(`[['qty', ''], ['qty', ' '], ['qty', null], ['qty', 'abc'], ['qty', '-1'], ['qty', '0'], ['qty', '1.001'], ['pct', '101'], ['pct', '-1']].map(([m, v])=>floorEdit(m, v, 1, 5).err)`), ['empty', 'empty', 'empty', 'empty', 'neg', 'zero', 'over', 'pct', 'neg']);
+    eq(run(`[floorEdit('qty', '0.5', 0, 5).err, floorEdit('qty', '1', 1, 5), floorEdit('pct', '40', 0.9, 5)]`), ['nohold', {f: {mode: 'qty', qty: 1, at: 5}, left: 0}, {f: {mode: 'pct', qty: 0.36, pct: 40, base: 0.9, at: 5}, left: 0.54}]);
+  });
   test('底倉 40%、賣 15% = 0.09；比例換成固定數量；已達底倉不給負數', ()=>{
     seed(`floors = {bitcoin: makeFloor('pct', 40, 1, 5)}`);
     eq(run(`[floors.bitcoin.qty, alertPlanOf({coin: 'bitcoin', act: 'sell', pct: 15}).qty, alertPlanOf({coin: 'bitcoin', act: 'sell', pct: 15}).avail]`), [0.4, 0.09, 0.6]);
