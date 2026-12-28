@@ -59,6 +59,14 @@ runSuite(async ({ORIGIN, send, ev, navigate, waitFor, check, assert, eqv, sleep}
     }
     eqv(await ev(`[floors.bitcoin.qty, loadJSON('coin_floors').bitcoin.qty]`), [0.4, 0.4]); await click('cancel');
   });
+  await check('上方的設定表單也擋下空白、負數、超過持倉與沒有持倉；剛好等於持倉可以設定', async ()=>{
+    const add = async (coin, mode, v) => { await ev(`(()=>{ document.getElementById('floor-coin').value = '${coin}'; document.getElementById('floor-mode').value = '${mode}'; document.getElementById('floor-value').value = '${v}'; saveFloorForm(); })()`); return status(); };
+    const was = await ev(`JSON.stringify([floors, loadJSON('coin_floors')])`);
+    for(const [mode, v, want] of [['qty', '', '請輸入數字'], ['qty', '-1', '不能是負數'], ['qty', '0', '要大於 0'], ['qty', '1.01', '最多可設 1 BTC'], ['pct', '101', '最多 100']]){ const t = await add('bitcoin', mode, v); assert(t.includes(want), `${mode} ${v}：${t}`); }
+    await ev(`portfolios[0].holding.ethereum = 0`); assert((await add('ethereum', 'qty', '1')).includes('沒有持倉')); await ev(`portfolios[0].holding.ethereum = 10; renderAlerts()`);
+    eqv(await ev(`JSON.stringify([floors, loadJSON('coin_floors')])`), was); eqv(await rest(), before);
+    assert((await add('bitcoin', 'qty', '1')).includes('已設定 BTC 底倉 1')); assert((await head()).includes('已達底倉')); await add('bitcoin', 'qty', '0.4'); eqv([await head(), await item('s1')], [h0, a0]);
+  });
   await check('儲存後清單各階、標題、底倉列立即更新；執行紀錄、提醒、持倉不變；不發通知', async ()=>{
     await setFloor('0.7'); assert((await row()).includes('底倉 0.7') && (await row()).includes('可賣 0.3'), await row());
     assert((await head()).includes('還剩可賣 0.3 BTC'), await head()); assert((await item('s1')).includes('≈ 0.045 BTC') && (await item('s2')).includes('≈ 0.06 BTC'), await item('s1'));

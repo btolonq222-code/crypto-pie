@@ -425,8 +425,8 @@ const floorField = k => floorRow(floorForm.id).querySelector(`[data-fl="${k}"]`)
 const readFloorForm = () => floorEdit(floorField('mode').value, floorField('value').value, effHold(floorForm.id), Date.now());
 function floorErrText(err, id){
   const max = `${M(effHold(id).toLocaleString('en-US', {maximumSignificantDigits: 12}))} ${coinSymbol(id)}`;
-  return {empty: `請輸入數字，不能空白（最多 ${max}）。`, neg: '底倉不能是負數。', zero: '底倉要大於 0；不想留底倉請取消編輯後按「刪除」。', pct: '百分比最多 100。',
-    nohold: '這個幣目前沒有持倉，無法修改底倉；原本的設定會保留。', over: `底倉不能超過目前持倉，最多可設 ${max}。`}[err];
+  return {empty: `請輸入數字，不能空白（最多 ${max}）。`, neg: '底倉不能是負數。', zero: '底倉要大於 0；不想留底倉就不用設定，已設定的請按「刪除」。', pct: '百分比最多 100。',
+    nohold: '這個幣目前沒有持倉，無法設定底倉（已有的設定不會改變）。', over: `底倉不能超過目前持倉，最多可設 ${max}。`}[err];
 }
 function floorMsg(text, warn){ const m = floorRow(floorForm.id).querySelector('.floor-msg'); if(m.textContent !== text) m.textContent = text; m.classList.toggle('warn', !!warn); }
 function previewFloor(){
@@ -481,12 +481,11 @@ function renderAlertsKeep(){
   syncEditForm();
 }
 function saveFloorForm(){
-  const id = $('floor-coin').value, mode = $('floor-mode').value, v = parseFloat($('floor-value').value), st = $('floor-status');
+  const id = $('floor-coin').value, st = $('floor-status');
   if(!id) return;
   settleExecs();
-  if(mode === 'pct' && !(effHold(id) > 0)){ st.textContent = '⚠ 這個幣目前沒有持倉，不能用比例設定，請改用固定數量。'; return; }
-  const f = makeFloor(mode, v, effHold(id), Date.now());
-  if(!f){ st.textContent = mode === 'pct' ? '⚠ 請輸入大於 0、最多 100 的百分比。' : '⚠ 請輸入大於 0 的數量。'; return; }
+  const {f, err} = floorEdit($('floor-mode').value, $('floor-value').value, effHold(id), Date.now());
+  if(err){ st.textContent = '⚠ ' + floorErrText(err, id); $('floor-value').focus(); return; }
   floors[id] = f;
   if(floorForm && floorForm.id === id) floorForm = null;
   saveFloors();
