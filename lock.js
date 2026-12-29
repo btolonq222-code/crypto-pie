@@ -40,7 +40,7 @@ const LOCK = (() => {
   // 建立新的金鑰與設定；raw 只給呼叫端立刻使用
   async function create(pass){
     const raw = rand(32);
-    return {raw, meta: {v: 1, pass: await wrapPass(raw, pass), bio: null, idle: 5, bg: 'now'}};
+    return {raw, meta: {v: 1, kid: to64(rand(9)), pass: await wrapPass(raw, pass), bio: null, idle: 5, bg: 'now'}};
   }
   // 密碼錯誤回傳 null
   async function unwrapPass(meta, pass){
@@ -53,6 +53,8 @@ const LOCK = (() => {
   }
 
   /* ---------- 加密備份檔 ---------- */
+  // 檔案格式（v 是外層加密格式的版本，解密後的 version 是資料版本；改格式時調高 v，並保留讀舊版的程式）：
+  //   {enc: 'crypto-pie-backup', v: 1, kdf, iter, salt, iv, ct}，ct = AES-256-GCM(JSON)，每次匯出都用新的 salt 與 iv
   const isEncBackup = o => !!o && o.enc === 'crypto-pie-backup';
   async function encryptBackup(obj, pass){
     const salt = rand(16);
@@ -61,10 +63,8 @@ const LOCK = (() => {
   async function decryptBackup(o, pass){
     const it = Number(o.iter);
     if(o.v !== 1 || !(it >= 100000 && it <= 5000000)) throw new Error('不支援這個加密備份的版本');
-    let b;
-    const key = await passKey(pass, from64(o.salt), it);
-    try{ b = await openBytes(key, 'backup', unpack(o)); }catch(e){ throw new Error('解不開：備份密碼不對，或檔案已損壞'); }
-    return JSON.parse(td.decode(b));
+    try{ return JSON.parse(td.decode(await openBytes(await passKey(pass, from64(o.salt), it), 'backup', unpack(o)))); }
+    catch(e){ throw new Error('解不開：備份密碼不對，或檔案已損壞'); }
   }
 
   /* ---------- 密碼強度與重試等待 ---------- */
@@ -146,8 +146,8 @@ function lockUncover(){
 function lockFails(){
   try{ const f = JSON.parse(localStorage.getItem('lock_fail')) || {}; return {n: Number(f.n) || 0, until: Number(f.until) || 0}; }catch(e){ return {n: 0, until: 0}; }
 }
-// 顯示解鎖畫面，直到解開；回傳資料金鑰。wipe：清除本機資料（使用者確認後才呼叫）
-function lockGate(meta, wipe){
+// 顯示解鎖畫面，直到解開；回傳資料金鑰。wipe：清除本機資料；replace：用備份取代本機資料（都要使用者確認後才呼叫）
+function lockGate(meta, wipe, replace){
   LOCK.normOpts(meta);
   lockCover('');
   const form = lockEl('lock-form'), inp = lockEl('lock-pass'), btn = lockEl('lock-submit'), bio = lockEl('lock-bio'), msg = lockEl('lock-msg');
@@ -211,9 +211,20 @@ function lockGate(meta, wipe){
       setBusy(false);
       if(lockFails().until > Date.now()) wait();
     };
+    lockEl('lock-import').onclick = () => lockEl('lock-import-file').click();
+    lockEl('lock-import-file').onchange = async e => {
+      const file = e.target.files[0];
+      e.target.value = '';
+      if(!file || busy) return;
+      msg.textContent = '';
+      let o;
+      try{ o = JSON.parse(await file.text()); }catch(err){ msg.textContent = '這不是備份檔，或檔案已損壞。'; return; }
+      const next = data => askImport(data, {gate: replace});
+      if(LOCK.isEncBackup(o)) openEncImport(o, next, true); else next(o);
+    };
     lockEl('lock-forgot').onclick = () => pageDialog({title: '忘記解鎖密碼', danger: true, onLock: true,
       body: `<p>解鎖密碼沒有存在任何地方，也沒有人能幫你找回。${meta.bio ? `先試試 ${lockEsc(meta.bio.name)}；` : ''}真的都不能用時，這台裝置上加密的資料<b>無法還原</b>，只能清除後重新設定。</p>
-        <p>清除會刪掉<b>這台裝置</b>上的持倉、交易、提醒、還原點和 API 設定。清除後可以匯入備份檔，或用雲端同步下載回來；如果沒有備份，持倉要重新輸入。雲端 Gist 與 Worker 的資料不會被刪。</p>
+        <p>清除會刪掉<b>這台裝置</b>上的持倉、交易、提醒、還原點和 API 設定。有備份檔的話，請取消，改按「從備份檔還原」。清除後也可以用雲端同步下載回來；都沒有的話，持倉要重新輸入。雲端 Gist 與 Worker 的資料不會被刪。</p>
         <label>確定要清除，請輸入「清除」：<input type="text" name="word" autocomplete="off"></label>`,
       actions: [{text: '清除這台裝置的資料', cls: 'danger', run: async d => {
         if(d.querySelector('[name=word]').value.trim() !== '清除') return '請輸入「清除」兩個字。';
@@ -416,24 +427,70 @@ async function saveLockOpts(patch){
 // data 省略時匯出目前的全部資料；上鎖啟用時，匯出未加密的檔案要另外選
 function openEncExport(data, filename){
   const day = localDateStr(), full = !data;
-  const d = pageDialog({title: '匯出加密備份', body: `<p>備份檔會用下面的密碼加密，匯入時要輸入同一組。<b>請把備份密碼記在別的地方</b>：忘記就打不開；如果和解鎖密碼相同，兩個會一起忘記。</p>${newPassHtml('備份密碼')}`,
+  const d = pageDialog({title: '匯出加密備份', body: `<p>備份檔會用下面的密碼加密，匯入時要輸入同一組。<b>請把備份密碼記在別的地方</b>：忘記備份密碼，這個備份檔也救不回來。可以和解鎖密碼相同，但忘記時兩個會一起失效。</p><p class="muted">不包含交易所 API 金鑰、推播、Worker 和雲端同步的設定，還原後要重新填。</p>${newPassHtml('備份密碼')}`,
     actions: [{text: '加密並下載', run: async dd => {
       const e = newPassError(dd);
       if(e) return e;
-      downloadBlob((filename || `crypto_assets_backup_${day}`) + '_encrypted.json', new Blob([JSON.stringify(await LOCK.encryptBackup(data || buildBackup(), dlgVal(dd, 'p1')))], {type: 'application/json'}));
-      if(full) noteBackup('手動匯出（加密）');
+      downloadBlob(filename ? filename + '_encrypted.json' : `crypto-pie-backup-${day}.json`, new Blob([JSON.stringify(await LOCK.encryptBackup(data || buildFileBackup(true), dlgVal(dd, 'p1')))], {type: 'application/json'}));
+      if(full) noteBackup('手動匯出（加密）', true);
     }}, {text: '改成下載未加密檔…', run: ()=>{ setTimeout(()=>openPlainExport(data, filename), 0); }}]});
   bindPassHint(d);
 }
 function openPlainExport(data, filename){
   pageDialog({title: '匯出未加密的備份？', danger: true, body: '<p>這個檔案<b>沒有加密</b>，任何拿到檔案的人都看得到你的持倉與交易，上鎖保護不到它。</p>',
     actions: [{text: '仍要下載未加密檔', cls: 'danger', run: ()=>{
-      downloadBlob((filename || 'crypto_assets_backup_' + localDateStr()) + '.json', new Blob([JSON.stringify(data || buildBackup(), null, 2)], {type: 'application/json'}));
+      downloadBlob((filename || 'crypto_assets_backup_' + localDateStr()) + '.json', new Blob([JSON.stringify(data || buildFileBackup(), null, 2)], {type: 'application/json'}));
       if(!data) noteBackup('手動匯出');
     }}]});
 }
-function openEncImport(o, then){
-  pageDialog({title: '匯入加密備份', body: '<label>備份密碼<input type="password" name="p" autocomplete="off" aria-label="備份密碼"></label>',
+// 備份內容的摘要；不是備份就回傳 null。日期：exported_at（2026-12 之後的備份才有）
+function backupInfo(data){
+  if(!data || typeof data !== 'object') return null;
+  const n = x => Array.isArray(x) ? x.length : 0, old = !n(data.portfolios) && Array.isArray(data.cryptos) && !!data.holding;
+  if(!old && !(n(data.portfolios) && data.portfolios.every(p=>p && typeof p === 'object'))) return null;
+  const pfs = old ? [data] : data.portfolios, at = Number(data.exported_at), coins = new Set(pfs.flatMap(p=>Array.isArray(p.cryptos) ? p.cryptos : []));
+  return {at: at > 0 ? at : 0, pfs: pfs.length, coins: coins.size, txs: pfs.reduce((t, p)=>t + n(p.txs), 0), alerts: n(data.price_alerts),
+    floors: data.floors && typeof data.floors === 'object' ? Object.keys(data.floors).length : 0, execs: n(data.exec_log)};
+}
+const backupCounts = i => `${i.pfs} 個投資組合（${i.coins} 個幣種、${i.txs} 筆交易）、${i.alerts} 個提醒、${i.floors} 個底倉、${i.execs} 筆執行紀錄`;
+// 匯入前先顯示摘要，確認後才取代。gate：在解鎖畫面匯入（主程式還沒載入），傳入 STORE 的 replace
+function askImport(data, {gate = null} = {}){
+  const i = backupInfo(data);
+  if(!i){ pageDialog({title: '無法匯入', cancel: '關閉', onLock: !!gate, body: '<p>檔案裡沒有投資組合資料，目前的資料沒有改變。</p>'}); return; }
+  const date = i.at ? new Date(i.at).toLocaleString('zh-TW', {hour12: false, dateStyle: 'medium', timeStyle: 'short'}) : '沒有記錄（較早的備份）';
+  const d = pageDialog({title: gate ? '用備份取代這台裝置的資料？' : '匯入備份？', danger: true, onLock: !!gate,
+    body: `<p>備份日期：<b>${lockEsc(date)}</b><br>內容：${backupCounts(i)}</p>${gate ?
+      `<p class="warn"><b>這台裝置上目前加密的資料（包含還原點）會全部被取代，無法復原。</b>如果還記得解鎖密碼，請先解鎖，再到「設定／備份」匯入，會保留還原點和 API 設定。</p>
+       <p>交易所 API、推播、Worker 和雲端同步的設定不在備份裡，要重新填；Worker 會繼續用它上次收到的提醒運作。匯入後照樣加密保存，請設定新的解鎖密碼：</p>${newPassHtml('新的解鎖密碼')}` :
+      `<p>目前：${backupCounts(backupInfo(buildBackup()))}</p><p class="warn"><b>匯入會覆蓋目前所有的投資組合、交易與提醒。</b>匯入前會自動存一份本機還原點。</p>`}`,
+    actions: [{text: '覆蓋並匯入', cls: 'danger', run: async dd => {
+      if(!gate){
+        if(!applyBackupData(data, {snapReason: '匯入備份前'})) return '匯入失敗：備份內容不正確。';
+        markLocalChange();
+        return;
+      }
+      const e = newPassError(dd);
+      if(e) return e;
+      const c = await LOCK.create(dlgVal(dd, 'p1'));
+      try{ await gate(await LOCK.dataKey(c.raw), c.meta, JSON.stringify(data)); }
+      catch(err){ return '匯入失敗，原本的資料沒有改變：' + err.message; }
+      finally{ c.raw.fill(0); }
+      location.reload(); // 用新密碼解鎖後，由 applyPendingImport 套用
+    }}]});
+  if(gate) bindPassHint(d);
+}
+// 在解鎖畫面匯入的備份（已用新的金鑰加密保存）：主程式載入後套用一次
+function applyPendingImport(){
+  const raw = loadJSON('pending_import', null);
+  if(!raw) return;
+  let ok = false;
+  try{ ok = applyBackupData(raw, {snapReason: ''}); }catch(e){ console.error('套用備份失敗', e); }
+  if(ok) markLocalChange();
+  removeJSON('pending_import');
+  pageDialog({title: ok ? '備份已還原' : '備份沒有套用成功', cancel: '知道了', body: ok ? `<p>已還原 ${backupCounts(backupInfo(raw))}。</p><p>生物辨識、交易所 API、推播、Worker 和雲端同步需要的話，請到「設定／備份」和各分頁重新設定。</p>` : '<p>請到「設定／備份」按「匯入」再試一次。</p>'});
+}
+function openEncImport(o, then, onLock = false){
+  pageDialog({title: '匯入加密備份', onLock, body: '<label>備份密碼<input type="password" name="p" autocomplete="off" aria-label="備份密碼"></label>',
     actions: [{text: '解密', run: async d => { const data = await LOCK.decryptBackup(o, dlgVal(d, 'p')); setTimeout(()=>then(data), 0); }}]});
 }
 

@@ -2520,14 +2520,32 @@ function buildBackup(){
   return { version: 3, portfolios, active_portfolio: activePf, asset_history: getHistory(), price_alerts: priceAlerts,
            floors, exec_log: execLog, dca_plans: dcaPlans, flow_events: flowEvents, scenarios, wallets: acctReady() ? wallets : (loadJSON('wallets', []) || []), settings: {cost_method: costMethod, reward_basis: rewardBasis, rebal: rebalCfg, coin_cats: coinCats} };
 }
+// 匯出成檔案時多帶日期；加密檔再加上報稅、目標、匯入欄位對應等偏好。雲端同步仍用 buildBackup，格式不變
+function buildFileBackup(prefs = false){
+  const p = {};
+  if(prefs) for(const k of ['tax_cfg', 'goal_cfg', 'csv_maps', 'extra_coin_info']){ const v = loadJSON(k, null); if(v) p[k] = v; }
+  return Object.assign(buildBackup(), {exported_at: Date.now()}, prefs ? {prefs: p} : {});
+}
+function applyBackupPrefs(p){
+  const obj = x => !!x && typeof x === 'object' && !Array.isArray(x);
+  if(!obj(p)) return;
+  if(obj(p.tax_cfg)){ for(const k of Object.keys(taxCfg)) if(['string', 'number'].includes(typeof p.tax_cfg[k])) taxCfg[k] = p.tax_cfg[k]; saveJSON('tax_cfg', taxCfg); }
+  if(obj(p.goal_cfg) && Number(p.goal_cfg.target) > 0) saveJSON('goal_cfg', {target: Number(p.goal_cfg.target)});
+  if(obj(p.csv_maps)) saveJSON('csv_maps', p.csv_maps);
+  if(obj(p.extra_coin_info)){
+    for(const c of Object.values(p.extra_coin_info)) if(obj(c) && [c.id, c.symbol, c.name].every(x=>x && typeof x === 'string')) extraCoins[c.id] = {id: c.id, symbol: c.symbol, name: c.name};
+    saveJSON('extra_coin_info', extraCoins);
+    setCoinList(allCoins);
+  }
+}
 function downloadBackup(filename){
-  downloadBlob(filename, new Blob([JSON.stringify(buildBackup(), null, 2)], {type:'application/json'}));
+  downloadBlob(filename, new Blob([JSON.stringify(buildFileBackup(), null, 2)], {type:'application/json'}));
 }
 // 套用備份（匯入 JSON、雲端同步共用）；mergeHistory：歷史紀錄合併而不是取代
 function applyBackupData(data, {mergeHistory = false, snapReason = '套用備份前'} = {}){
   let pfs = null;
   const valid = data && ((Array.isArray(data.portfolios) && data.portfolios.length) || (data.cryptos && data.holding));
-  if(valid) takeSnapshot(snapReason);
+  if(valid && snapReason) takeSnapshot(snapReason);
   // 成本法要在重算交易（normalizePortfolio）之前套用
   if(data && data.settings && COST_METHODS[data.settings.cost_method]){ setCostMethod(data.settings.cost_method); localStorage.setItem('cost_method', costMethod); $('cost-method').value = costMethod; }
   if(data && data.settings && REWARD_BASES[data.settings.reward_basis]){ setRewardBasis(data.settings.reward_basis); localStorage.setItem('reward_basis', rewardBasis); $('reward-basis').value = rewardBasis; }
@@ -2535,6 +2553,7 @@ function applyBackupData(data, {mergeHistory = false, snapReason = '套用備份
   else if(data && data.cryptos && data.holding) pfs = [normalizePortfolio({id:'p1', name:'我的資產', cryptos:data.cryptos, holding:data.holding})]; // 舊版備份
   if(!pfs) return false;
   portfolios = pfs;
+  applyBackupPrefs(data.prefs);
   clearUndo(); // 整份資料換掉了，之前的復原步驟不再適用
   closeOpening();
   saveJSON('portfolios', portfolios);
@@ -2585,6 +2604,7 @@ let backupCfg = loadJSON('backup_cfg', null) || {dest: 'snap', freq: localStorag
 if(!['snap', 'file'].includes(backupCfg.dest)) backupCfg.dest = 'snap';
 if(!['daily', 'weekly', 'off'].includes(backupCfg.freq)) backupCfg.freq = 'daily';
 function renderBackupCfg(){
+  renderEncBackupTip();
   $('backup-freq').value = backupCfg.freq;
   $('backup-dest').value = backupCfg.dest;
   $('backup-dest').disabled = backupCfg.freq === 'off';
@@ -2624,6 +2644,7 @@ function importData(e){
 function importBackup(data){
     const ok = data && ((Array.isArray(data.portfolios) && data.portfolios.length) || (data.cryptos && data.holding));
     if(!ok){ alert("匯入格式錯誤"); return; }
+    if(lockReady()){ askImport(data); return; } // 頁內顯示備份日期與摘要，確認後才覆蓋
     if(!confirm('匯入會覆蓋目前所有的投資組合資料，確定要匯入嗎？')) return;
     applyBackupData(data, {snapReason: '匯入備份前'});
     markLocalChange();
@@ -3195,4 +3216,5 @@ function initApp(){
     savePriceAlerts();
     renderAlerts();
   });
+  if(lockReady()) applyPendingImport();
 }

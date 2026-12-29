@@ -302,6 +302,7 @@ function toggleSettings(on, focusId){
   $('settings-toggle').classList.toggle('active', show);
   if(!show){ maskSecrets(); return; }
   renderSyncOverview();
+  renderEncBackupTip();
   if(focusId === 'sync' && $('sync-panel').hidden) toggleSyncPanel();
   (focusId === 'sync' ? $('sync-panel') : el).scrollIntoView({block: 'nearest'});
 }
@@ -380,7 +381,18 @@ function maskSecrets(){ document.querySelectorAll('.secret-wrap').forEach(w=>set
 // 最近一次成功／失敗（只存這台裝置）：{owner: GitHub 帳號, okAt, kind, errAt, err}
 let syncInfo = loadJSON('sync_info', {}) || {};
 function noteSync(patch){ syncInfo = Object.assign(syncInfo, patch); saveJSON('sync_info', syncInfo); renderSyncOverview(); }
-function noteBackup(kind){ saveJSON('last_backup', {ts: Date.now(), kind}); renderSyncOverview(); }
+function noteBackup(kind, enc = false){ saveJSON('last_backup', {ts: Date.now(), kind}); if(enc) saveJSON('last_enc_backup', Date.now()); renderSyncOverview(); renderEncBackupTip(); }
+// 設定頁的一行提醒：從未匯出加密備份，或超過 30 天
+const ENC_BACKUP_DAYS = 30;
+function encBackupTip(ts, now){
+  if(!(ts > 0)) return {text: '上次匯出加密備份：尚未匯出', warn: '建議按「加密匯出」存一份到別的地方。'};
+  const days = Math.max(0, Math.floor((now - ts) / 864e5));
+  return {text: `上次匯出加密備份：${localDateStr(new Date(ts)).replace(/-/g, '/')}（${days ? `${days} 天前` : '不到 1 天'}）`, warn: now - ts > ENC_BACKUP_DAYS * 864e5 ? `已超過 ${ENC_BACKUP_DAYS} 天，建議再匯出一份。` : ''};
+}
+function renderEncBackupTip(){
+  const old = loadJSON('last_backup', null), ts = Number(loadJSON('last_enc_backup', 0)) || (old && old.kind === '手動匯出（加密）' ? old.ts : 0), t = encBackupTip(ts, Date.now()); // 舊版只記在 last_backup
+  setHtml($('enc-backup-tip'), `${t.text}${t.warn ? ` <span class="warn">⚠ ${t.warn}</span>` : ''}`);
+}
 // .sync-overview：設定選單裡的精簡版（錢包合併成一列）；.status-center：每個錢包、交易所、提醒、推播、Worker 各一列，加上最近觸發紀錄
 function renderSyncOverview(){
   const rows = [], full = [], when = ts => ts ? fmtTime(ts) : '尚未成功過';

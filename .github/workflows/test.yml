@@ -41,6 +41,10 @@ jobs:
         run: node tests/browser-alerts.js
         env:
           BROWSER: /usr/bin/google-chrome
+      - name: 瀏覽器測試：加密備份（離線）
+        run: node tests/browser-backup.js
+        env:
+          BROWSER: /usr/bin/google-chrome
       - name: 瀏覽器測試：上鎖保護與隱藏金額（離線）
         run: node tests/browser-lock.js
         env:

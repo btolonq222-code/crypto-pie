@@ -200,12 +200,12 @@ runSuite(async ({ORIGIN, send, ev, navigate, check, assert, eqv, sleep})=>{
     await ev(`(()=>{ window.__dl = []; window.downloadBlob = (n, b)=>window.__dl.push([n, b]); })()`);
     await ev(`exportData()`); await fill('dialog[open] [name=p1]', 'backup-pass'); await fill('dialog[open] [name=p2]', 'backup-pass'); await ok();
     assert(await waitFor(`window.__dl.length === 1`));
-    const [n, txt] = await ev(`window.__dl[0][1].text().then(t=>[window.__dl[0][0], t])`); assert(/_encrypted\.json$/.test(n) && !/機密|solana/.test(txt));
+    const [n, txt] = await ev(`window.__dl[0][1].text().then(t=>[window.__dl[0][0], t])`); assert(/^crypto-pie-backup-\d{4}-\d\d-\d\d\.json$/.test(n) && !/機密|solana/.test(txt));
     eqv(await ev(`LOCK.decryptBackup(JSON.parse(${JSON.stringify(txt)}), 'backup-pass').then(o=>o.portfolios[0].name)`), '機密組合');
     await ev(`exportData()`); await click('dialog[open] [data-i="1"]'); assert(await dlgTitle('未加密')); eqv(await ev(`window.__dl.length`), 1); await cancel();
     await ev(`(()=>{ portfolios[0].name = '改掉'; importData({target: {files: [new Blob([${JSON.stringify(txt)}])], value: ''}}); })()`);
     assert(await dlgTitle('匯入加密備份')); await fill('dialog[open] [name=p]', 'nope'); await ok(); assert(await waitFor(`document.querySelector('dialog[open] .dlg-err').textContent.includes('解不開')`));
-    await fill('dialog[open] [name=p]', 'backup-pass'); await ok(); assert(await waitFor(`portfolios[0].name === '機密組合'`)); eqv(await state(), before);
+    await fill('dialog[open] [name=p]', 'backup-pass'); await ok(); assert(await dlgTitle('匯入備份？')); await ok(); assert(await waitFor(`portfolios[0].name === '機密組合'`)); eqv(await state(), before);
   });
   await check('變更密碼：舊的失效、新的有效，生物辨識照常', async ()=>{
     await ev(`openPassChange()`); await fill('dialog[open] [name=cur]', 'wrong'); await fill('dialog[open] [name=p1]', '294716'); await fill('dialog[open] [name=p2]', '294716'); await ok();

@@ -1064,6 +1064,22 @@ module.exports = ({test, section, run, eq, near, ok, setPortfolio})=>{
       return [LOCK.isEncBackup(JSON.parse(txt)), LOCK.isEncBackup(o), /portfolios|機密/.test(txt), JSON.stringify(await LOCK.decryptBackup(JSON.parse(txt), 'backup-pass')) === JSON.stringify(o), /解不開/.test(err)];
     })()`), [true, false, false, true, true]);
   });
+  test('加密備份：每份 salt 與 IV 不同、帶日期但不含秘密；竄改或壞檔都是同一個錯誤；雲端格式不變', async ()=>{
+    const r = await run(`(async()=>{
+      const a = await LOCK.encryptBackup({x: 1}, 'backup-pass'), b = await LOCK.encryptBackup({x: 1}, 'backup-pass'), errs = [];
+      for(const o of [{...a, ct: 'AAAA' + a.ct.slice(4)}, {...a, ct: '@@'}, {...a, salt: undefined}]) try{ await LOCK.decryptBackup(o, 'backup-pass'); errs.push('ok'); }catch(e){ errs.push(e.message); }
+      let v = ''; try{ await LOCK.decryptBackup({...a, v: 9}, 'backup-pass'); }catch(e){ v = e.message; }
+      const f = buildFileBackup(true), s = JSON.stringify(f);
+      return [a.v, a.iter, a.salt !== b.salt, a.iv !== b.iv, new Set(errs).size, /密碼不對，或檔案已損壞/.test(errs[0]), /版本/.test(v), f.exported_at > 0, /tgToken|exch_keys|worker_cfg|sync_cfg/.test(s), 'exported_at' in buildBackup(), 'prefs' in buildBackup()];
+    })()`);
+    eq(r, [1, 600000, true, true, 1, true, true, true, false, false, false]);
+  });
+  test('備份摘要與 30 天提醒', ()=>{
+    eq(run(`[null, {}, {portfolios: []}, {portfolios: [null]}].map(backupInfo)`), [null, null, null, null]);
+    eq(run(`backupInfo({exported_at: 5, portfolios: [{cryptos: ['a', 'b'], txs: [1]}, {cryptos: ['b']}], price_alerts: [1, 2], floors: {a: 1}, exec_log: [1]})`), {at: 5, pfs: 2, coins: 2, txs: 1, alerts: 2, floors: 1, execs: 1});
+    eq(run(`backupInfo({cryptos: ['a'], holding: {a: 1}})`), {at: 0, pfs: 1, coins: 1, txs: 0, alerts: 0, floors: 0, execs: 0});
+    eq(run(`(()=>{ const n = Date.now(); return [0, n - 30 * 864e5, n - 31 * 864e5, n].map(t=>{ const x = encBackupTip(t, n); return [/尚未匯出/.test(x.text), !!x.warn]; }); })()`), [[true, true], [false, false], [false, true], [false, false]]);
+  });
   test('密碼強度與失敗等待時間遞增', ()=>{
     eq(run(`['12345', '123456', '000000', '19900101', '294716', 'Tr7!kQz9', 'purple-tiger-Lamp-42'].map(p=>LOCK.strength(p).level)`), [-1, 0, 0, 0, 1, 2, 3]);
     eq(run(`[1, 2, 3, 4, 5, 20].map(n=>LOCK.failWait(n) / 1000)`), [0, 0, 5, 10, 20, 900]);
@@ -1071,7 +1087,7 @@ module.exports = ({test, section, run, eq, near, ok, setPortfolio})=>{
   test('每個會存資料的 key 都有分類：不是加密，就是列在公開清單', ()=>{
     const fs = require('fs'), path = require('path'), root = path.join(__dirname, '..');
     const secret = new Set([...fs.readFileSync(path.join(root, 'index.html'), 'utf8').match(/const SECRET = new Set\(\[([\s\S]*?)\]\)/)[1].matchAll(/'(\w+)'/g)].map(m=>m[1]));
-    const pub = new Set(['btc_history', 'fx_hist', 'cg_coins_list', 'usd2twdCache', 'table_sort', 'hist_view', 'backup_cfg', 'last_backup', 'alert_checked',
+    const pub = new Set(['btc_history', 'fx_hist', 'cg_coins_list', 'usd2twdCache', 'table_sort', 'hist_view', 'backup_cfg', 'last_backup', 'last_enc_backup', 'alert_checked',
       'theme', 'privacy_mode', 'privacy_pct', 'local_updated_at', 'cost_method', 'reward_basis', 'active_portfolio', 'apiProvider', 'cg_coins_list_ts', 'twd_default', 'alert_cur', 'auto_backup_enabled',
       'last_auto_backup_date', 'main_tab', 'acct_auto', 'analysis_cur', 'pie_view', 'kline_mode', 'kline_int', 'kline_', 'kline_wall', 'kline_stable', 'push_daily_last', 'worker_cfg_hash', 'lock_fail', 'store_idb', 'store_pending', 'lock_on', 'binanceSymbolCache']);
     const miss = [];

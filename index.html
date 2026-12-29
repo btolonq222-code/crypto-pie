@@ -23,7 +23,7 @@
   </script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3"></script>
   <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-datalabels@2.2.0"></script>
-  <link rel="stylesheet" href="app.css?v=16">
+  <link rel="stylesheet" href="app.css?v=17">
 </head>
 <body>
   <div class="container">
@@ -83,6 +83,7 @@
         <button class="btn soft" id="sync-toggle" onclick="toggleSyncPanel()">☁ 雲端同步</button>
       </div>
     </div>
+    <div class="muted" id="enc-backup-tip" style="font-size:13px;margin:6px 0 10px;"></div>
     <div class="section-box" id="lock-panel" style="margin-bottom:10px;">
       <label><input type="checkbox" id="lock-on"> <b>上鎖保護</b></label> <span id="lock-state" class="muted" role="status" aria-live="polite"></span>
       <div class="muted" style="font-size:13px;">保護的是<b>這台裝置</b>上的畫面與資料：本機資料用 AES-256 加密，解鎖後才讀得到。不包含已下載的檔案、已開啟的報表分頁、雲端 Gist（請另設加密密碼）和 Worker 上的提醒設定。<b>忘記解鎖密碼而且生物辨識也不能用時，加密的資料無法還原</b>，只能清除後重新輸入或從備份還原，請先匯出加密備份。</div>
@@ -588,7 +589,9 @@
         <input type="password" id="lock-pass" data-secret="1" placeholder="解鎖密碼或 PIN" aria-label="解鎖密碼或 PIN" autocomplete="current-password">
         <button type="submit" class="btn soft" id="lock-submit">用密碼解鎖</button>
         <button type="button" class="lock-link" id="lock-forgot">忘記密碼？</button>
+        <button type="button" class="lock-link" id="lock-import">從備份檔還原</button>
       </form>
+      <input type="file" id="lock-import-file" accept=".json,application/json" aria-label="選擇備份檔" hidden>
       <p id="lock-msg" role="status" aria-live="polite"></p>
     </div>
   </div>
@@ -608,13 +611,15 @@
       const SECRET = new Set(['portfolios', 'asset_history', 'last_prices', 'last_import', 'pf_snapshots', 'hist_px',
         'cryptos_holding', 'holding', 'price_alerts', 'coin_floors', 'exec_log', 'exec_tax_warned', 'dca_plans', 'dca_notified', 'flow_events', 'manual_base', 'jump_ok', 'opening_batches',
         'wallets', 'acct_balances', 'acct_notified', 'exch_keys', 'exch_keys_enc', 'exch_proxy', 'sol_rpc', 'push_cfg', 'push_last', 'worker_cfg', 'sync_cfg', 'sync_info', 'sync_state', 'trigger_log',
-        'scenarios', 'goal_cfg', 'tax_cfg', 'rebal_cfg', 'coin_cats', 'csv_maps', 'extra_coin_info', 'kline_opened', 'alert_groups_open', 'ind_cache', 'tvSymbolCache']);
+        'scenarios', 'goal_cfg', 'tax_cfg', 'rebal_cfg', 'coin_cats', 'csv_maps', 'extra_coin_info', 'kline_opened', 'alert_groups_open', 'ind_cache', 'tvSymbolCache', 'pending_import']);
       const mem = new Map();
       let db = null, bc = null, failed = false;
       // 上鎖保護：enc = {key: 資料金鑰, paused: 轉換中先不寫}；密文放 IndexedDB 的 enc（一項一筆），設定放 kv 的 lock_meta
       let enc = null, meta = null;
       const dirty = new Set(), lost = new Set(), plainPuts = new Set();
       let pumping = null;
+      // 資料庫裡的設定是不是還用同一把資料金鑰（其他分頁可能已經清除，或用備份取代過）
+      const sameKey = m => !!m && (m.kid || '') === (meta.kid || '');
       const isEnc = k => !!enc && SECRET.has(k), LSE = k => 'cpenc:' + k;
       const say = m => { if(bc) try{ bc.postMessage(m); }catch(e){} };
       const S = {
@@ -645,7 +650,7 @@
         // 只改指定的欄位，從資料庫裡最新的設定改起（其他分頁可能剛換過密碼）
         async saveMeta(patch){
           let m = null;
-          await txDone(['kv'], t => { const kv = t.objectStore('kv'), q = kv.get('lock_meta'); q.onsuccess = () => { if(q.result){ m = Object.assign(q.result, patch); kv.put(m, 'lock_meta'); } }; });
+          await txDone(['kv'], t => { const kv = t.objectStore('kv'), q = kv.get('lock_meta'); q.onsuccess = () => { if(sameKey(q.result)){ m = Object.assign(q.result, patch); kv.put(m, 'lock_meta'); } }; });
           if(!m) throw new Error('上鎖保護已經停用');
           meta = m; say({cmd: 'meta', m});
         },
@@ -769,7 +774,8 @@
           const t = db.transaction(stores, 'readwrite');
           t.oncomplete = () => res();
           t.onerror = t.onabort = () => rej(t.error || new Error('寫入 IndexedDB 失敗'));
-          fn(t);
+          // 途中拋出錯誤時要整個取消，否則前面已經排入的刪除照樣會生效
+          try{ fn(t); }catch(e){ try{ t.abort(); }catch(e2){} rej(e); }
         });
       }
       // 把改過的項目加密後寫入；一次處理一批，同一項連續修改只寫最後的內容。
@@ -780,10 +786,14 @@
           while(enc && !enc.paused && dirty.size){
             const ks = [...dirty], key = enc.key;
             dirty.clear();
-            let recs = null;
+            let recs = null, stale = false;
             try{
               recs = await Promise.all(ks.map(async k => [k, mem.has(k) ? await LOCK.seal(key, k, mem.get(k)) : null]));
-              await txDone(['enc'], t => { const st = t.objectStore('enc'); for(const [k, r] of recs) if(r) st.put(r, k); else st.delete(k); });
+              await txDone(['kv', 'enc'], t => {
+                const st = t.objectStore('enc'), q = t.objectStore('kv').get('lock_meta');
+                q.onsuccess = () => { if(!sameKey(q.result)){ stale = true; return; } for(const [k, r] of recs) if(r) st.put(r, k); else st.delete(k); };
+              });
+              if(stale){ location.reload(); return; } // 這個分頁的資料已經過時，不能再寫入
               for(const [k, r] of recs){ try{ localStorage.removeItem(LSE(k)); }catch(e){} say({k, r}); }
             }catch(e){
               console.warn('加密資料寫入 IndexedDB 失敗，密文改存 localStorage', e);
@@ -834,8 +844,28 @@
       async function wipe(){
         await txDone(['kv', 'enc'], t => { t.objectStore('kv').clear(); t.objectStore('enc').clear(); });
         dropPlain();
+        localStorage.removeItem('lock_on');
+        clearLocal();
+        say({cmd: 'reload'});
+      }
+      // localStorage 裡屬於舊資料的項目
+      function clearLocal(){
         for(const k of SECRET) localStorage.removeItem(LSE(k));
-        for(const k of ['lock_on', 'lock_fail', 'active_portfolio', 'local_updated_at', 'worker_cfg_hash', 'last_auto_backup_date', 'last_backup', 'alert_checked', 'push_daily_last', 'cg_coins_list_ts', 'acct_auto']) localStorage.removeItem(k);
+        for(const k of ['lock_fail', 'active_portfolio', 'local_updated_at', 'worker_cfg_hash', 'last_auto_backup_date', 'last_backup', 'last_enc_backup', 'alert_checked', 'push_daily_last', 'cg_coins_list_ts', 'acct_auto']) localStorage.removeItem(k);
+      }
+      // 在解鎖畫面用備份取代本機資料：換成新的金鑰，備份先加密放在 pending_import，下次解鎖後由主程式套用。
+      // 全部在同一個交易裡，失敗時原本的密文與設定都不變
+      async function replace(key, m, json){
+        const r = await LOCK.seal(key, 'pending_import', json);
+        if(await LOCK.open(key, 'pending_import', r) !== json) throw new Error('加密驗證失敗');
+        await txDone(['kv', 'enc'], t => {
+          const kv = t.objectStore('kv'), en = t.objectStore('enc');
+          en.clear(); en.put(r, 'pending_import');
+          for(const k of SECRET) kv.delete(k);
+          kv.put(m, 'lock_meta');
+        });
+        dropPlain();
+        clearLocal();
         say({cmd: 'reload'});
       }
       function open(){
@@ -891,7 +921,7 @@
         if(m){
           if(typeof LOCK === 'undefined'){ const e = new Error('lock'); e.lockMsg = '上鎖保護的程式檔（lock.js）沒有載入成功，無法解鎖。資料沒有遺失，請確認網路連線或防毒軟體後重新整理。'; throw e; }
           localStorage.setItem('lock_on', '1');
-          const key = await lockGate(m, wipe);
+          const key = await lockGate(m, wipe, replace);
           await readSecrets(key);
           meta = m; enc = {key, paused: false};
           // 沒有密文、卻有明文的項目（例如其他版本寫入的）：收進來加密；已有密文的以密文為準
@@ -934,7 +964,7 @@
     })();
     // 讀完 IndexedDB 再依序載入 calc.js（計算核心）與 app.js（主程式）；
     // 資料已經搬進 IndexedDB 卻打不開時，停下來提示，不要用空資料啟動
-    const APP_VER = '16'; // 改了任何 .js / app.css 時一起調高，避免瀏覽器快取到舊檔
+    const APP_VER = '17'; // 改了任何 .js / app.css 時一起調高，避免瀏覽器快取到舊檔
     // 依序載入：calc.js（計算核心）→ app.js（主程式）→ 各功能檔；全部載入後才啟動 initApp
     const APP_FILES = ['calc.js', 'app.js', 'import.js', 'tx-tools.js', 'analysis.js', 'overview.js', 'insight.js', 'kline.js', 'plan.js'];
     // 可選：載入失敗（網路或防毒軟體誤判攔截）時照常啟動，只有帳戶同步不能用
