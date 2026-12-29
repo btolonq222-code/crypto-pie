@@ -86,7 +86,7 @@
     <div class="muted" id="enc-backup-tip" style="font-size:13px;margin:6px 0 10px;"></div>
     <div class="section-box" id="lock-panel" style="margin-bottom:10px;">
       <label><input type="checkbox" id="lock-on"> <b>上鎖保護</b></label> <span id="lock-state" class="muted" role="status" aria-live="polite"></span>
-      <div class="muted" style="font-size:13px;">保護的是<b>這台裝置</b>上的畫面與資料：本機資料用 AES-256 加密，解鎖後才讀得到。不包含已下載的檔案、已開啟的報表分頁、雲端 Gist（請另設加密密碼）和 Worker 上的提醒設定。<b>忘記解鎖密碼而且生物辨識也不能用時，加密的資料無法還原</b>，只能清除後重新輸入或從備份還原，請先匯出加密備份。</div>
+      <div class="muted" style="font-size:13px;">保護的是<b>這台裝置</b>上的畫面與資料：本機資料用 AES-256 加密，解鎖後才讀得到。不包含已下載的檔案、已開啟的報表分頁、雲端 Gist（由另一把「Gist 加密密碼」保護，見「雲端同步」）和 Worker 上的提醒設定。<b>忘記解鎖密碼而且生物辨識也不能用時，加密的資料無法還原</b>，只能清除後重新輸入或從備份還原，請先匯出加密備份。</div>
       <div id="lock-opts" hidden>
         <div class="alert-form" style="margin-top:8px;">
           <label>閒置 <select id="lock-idle" aria-label="閒置多久自動上鎖"><option value="1">1 分鐘</option><option value="3">3 分鐘</option><option value="5">5 分鐘</option><option value="10">10 分鐘</option><option value="15">15 分鐘</option><option value="30">30 分鐘</option><option value="60">60 分鐘</option></select> 自動上鎖</label>
@@ -116,16 +116,19 @@
 
     <div class="section-box" id="sync-panel" hidden style="margin-bottom:10px;">
       <div class="sub-title">雲端同步（GitHub Gist）</div>
-      <div class="muted" style="font-size:13px;">把資料存到你自己 GitHub 帳號的私人 Gist，電腦和手機填同一組設定就能同步。需要一個只有 gist 權限的 token（<a href="https://github.com/settings/tokens/new?scopes=gist&amp;description=crypto-pie" target="_blank" rel="noopener">建立 token</a>）。私人 Gist 只要知道網址就能看到，<b>建議設定加密密碼</b>，雲端只會存加密後的內容。token 和密碼只存在這台裝置的瀏覽器裡。</div>
+      <div class="muted" style="font-size:13px;">把資料存到你自己 GitHub 帳號的私人 Gist，電腦和手機填同一組設定就能同步。需要一個只有 gist 權限的 token（<a href="https://github.com/settings/tokens/new?scopes=gist&amp;description=crypto-pie" target="_blank" rel="noopener">建立 token</a>）。資料會先在這台裝置用「Gist 加密密碼」加密（AES-256-GCM），Gist 上只有密文；沒有設定密碼就不會上傳。token 和密碼只存在這台裝置的瀏覽器裡。</div>
+      <div style="font-size:13px;margin-top:4px;"><b>Gist 加密密碼和網站的解鎖密碼是兩把不同的密碼</b>：解鎖密碼保護這台裝置上的資料，Gist 加密密碼保護雲端那一份，改其中一個不會影響另一個。<span class="warn"><b>忘記 Gist 加密密碼，雲端那份備份就救不回來</b>，網站和 GitHub 都無法重設，請另外記在安全的地方（例如密碼管理工具）。</span>其他裝置要填同一組才能下載。</div>
+      <div id="sync-plain" class="warn" style="margin-top:6px;" hidden>⚠ 雲端這份資料還沒加密，已暫停自動上傳。 <button class="btn" onclick="askEncryptRemote()">立即加密並重新上傳</button></div>
       <div class="alert-form" style="margin-top:6px;">
         <input type="password" id="sync-token" placeholder="GitHub token" aria-label="GitHub token" autocomplete="off">
         <input type="password" id="sync-gist" placeholder="Gist ID（第一次上傳會自動建立）" aria-label="Gist ID" spellcheck="false" autocomplete="off">
-        <input type="password" id="sync-pass" placeholder="加密密碼（建議）" aria-label="加密密碼" autocomplete="new-password">
+        <input type="password" id="sync-pass" placeholder="Gist 加密密碼（必填）" aria-label="Gist 加密密碼" autocomplete="new-password" oninput="renderSyncPassHint()">
         <label><input type="checkbox" id="sync-auto"> 自動同步</label>
         <button class="btn" onclick="saveSyncCfg()">儲存設定</button>
         <button class="btn soft" onclick="syncPush(true)">上傳</button>
         <button class="btn soft" onclick="syncPull(true)">下載</button>
       </div>
+      <div id="sync-pass-hint" class="muted" style="font-size:13px;" role="status" aria-live="polite"></div>
       <div id="sync-status" class="muted" style="font-size:13px;" role="status" aria-live="polite"></div>
     </div>
     </section>
@@ -964,7 +967,7 @@
     })();
     // 讀完 IndexedDB 再依序載入 calc.js（計算核心）與 app.js（主程式）；
     // 資料已經搬進 IndexedDB 卻打不開時，停下來提示，不要用空資料啟動
-    const APP_VER = '17'; // 改了任何 .js / app.css 時一起調高，避免瀏覽器快取到舊檔
+    const APP_VER = '18'; // 改了任何 .js / app.css 時一起調高，避免瀏覽器快取到舊檔
     // 依序載入：calc.js（計算核心）→ app.js（主程式）→ 各功能檔；全部載入後才啟動 initApp
     const APP_FILES = ['calc.js', 'app.js', 'import.js', 'tx-tools.js', 'analysis.js', 'overview.js', 'insight.js', 'kline.js', 'plan.js'];
     // 可選：載入失敗（網路或防毒軟體誤判攔截）時照常啟動，只有帳戶同步不能用

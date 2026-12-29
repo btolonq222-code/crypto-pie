@@ -260,15 +260,18 @@ module.exports = ({test, section, run, eq, near, ok, setPortfolio})=>{
     run(`syncCfg.pass = 'correct horse'`);
     const enc = await run(`encodePayload({updatedAt: 123, portfolios: [{id:'p', name:'中文'}]})`);
     const o = JSON.parse(enc);
-    eq([o.enc, o.updatedAt], ['AES-GCM-PBKDF2', 123]); ok(!enc.includes('中文'), '內容要加密');
+    eq([o.enc, o.v, o.iter, o.updatedAt], ['crypto-pie-gist', 1, 600000, undefined]); ok(!enc.includes('中文'), '內容要加密');
     const dec = await run(`decodePayload(${JSON.stringify(enc)})`);
-    eq(dec.portfolios[0].name, '中文');
+    eq([dec.data.portfolios[0].name, dec.data.updatedAt, dec.plain], ['中文', 123, false]);
     run(`syncCfg.pass = 'wrong'`);
     let msg = '';
     try{ await run(`decodePayload(${JSON.stringify(enc)})`); }catch(e){ msg = e.message; }
-    ok(/解密失敗/.test(msg), '錯誤密碼要失敗');
+    ok(/Gist 加密密碼不對，或雲端資料已損壞/.test(msg), '錯誤密碼要失敗');
     run(`syncCfg.pass = ''`);
-    eq(await run(`encodePayload({a: 1})`), '{"a":1}', '沒設密碼時不加密');
+    eq(await run(`encodePayload({a: 1}).then(()=>'ok', e=>e.code)`), 'nopass', '沒設密碼時不能上傳');
+    eq(await run(`decodePayload(${JSON.stringify(enc)}).then(()=>'ok', e=>e.code)`), 'nopass');
+    eq(await run(`Promise.all(['{壞掉', '{"a":1}', '{"enc":"crypto-pie-backup","v":1}', '{"enc":"crypto-pie-gist","v":9}', '{"portfolios":[{"id":"p"}],"updatedAt":5}'].map(t=>{ syncCfg.pass = 'x'; return decodePayload(t).then(r=>[r.plain, r.data.updatedAt], e=>e.code); }))`), ['bad', 'bad', 'bad', 'ver', [true, 5]]);
+    run(`syncCfg.pass = ''`);
   });
   test('備份不含 API 金鑰與推播 token；含排程、錢包與成本法', ()=>{
     run(`exchKeys = [{id:'k', ex:'okx', key:'K', secret:'S', pass:'P'}]; pushCfg.tgToken = 'T'`);

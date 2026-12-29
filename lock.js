@@ -67,6 +67,20 @@ const LOCK = (() => {
     catch(e){ throw new Error('解不開：備份密碼不對，或檔案已損壞'); }
   }
 
+  /* ---------- 雲端 Gist ---------- */
+  // 演算法和參數與備份檔相同，但用不同的標記和 aad，兩種檔案不能互相解開；每次上傳都用新的 salt 與 IV
+  const isEncGist = o => !!o && o.enc === 'crypto-pie-gist';
+  async function encryptGist(obj, pass){
+    const salt = rand(16);
+    return {enc: 'crypto-pie-gist', v: 1, kdf: 'PBKDF2-HMAC-SHA256', iter: ITER, salt: to64(salt), ...pack(await sealBytes(await passKey(pass, salt, ITER), 'gist', te.encode(JSON.stringify(obj))))};
+  }
+  // 密碼不對、內容損壞或參數不合理都直接丟錯，由呼叫端換成同一個訊息
+  async function decryptGist(o, pass){
+    const it = Number(o.iter);
+    if(!(it >= 100000 && it <= 5000000)) throw new Error('iter');
+    return JSON.parse(td.decode(await openBytes(await passKey(pass, from64(o.salt), it), 'gist', unpack(o))));
+  }
+
   /* ---------- 密碼強度與重試等待 ---------- */
   // level：-1 太短、0 很弱、1 弱、2 普通、3 強
   function strength(p){
@@ -127,7 +141,7 @@ const LOCK = (() => {
   const bioError = e => e.name === 'NotAllowedError' ? '驗證已取消或逾時' : e.name === 'InvalidStateError' ? '這個裝置已經註冊過' : e.message || String(e);
 
   return {ITER, MIN_LEN, IDLE, supported, seal, open, dataKey, pack, unpack, create, wrapPass, unwrapPass, wrapPrf, unwrapPrf,
-          isEncBackup, encryptBackup, decryptBackup, strength, failWait, normOpts, bioName, bioAvailable, bioRegister, bioUnlock, bioError};
+          isEncBackup, encryptBackup, decryptBackup, isEncGist, encryptGist, decryptGist, strength, failWait, normOpts, bioName, bioAvailable, bioRegister, bioUnlock, bioError};
 })();
 
 /* ================= 遮罩與解鎖畫面 ================= */
@@ -224,7 +238,7 @@ function lockGate(meta, wipe, replace){
     };
     lockEl('lock-forgot').onclick = () => pageDialog({title: '忘記解鎖密碼', danger: true, onLock: true,
       body: `<p>解鎖密碼沒有存在任何地方，也沒有人能幫你找回。${meta.bio ? `先試試 ${lockEsc(meta.bio.name)}；` : ''}真的都不能用時，這台裝置上加密的資料<b>無法還原</b>，只能清除後重新設定。</p>
-        <p>清除會刪掉<b>這台裝置</b>上的持倉、交易、提醒、還原點和 API 設定。有備份檔的話，請取消，改按「從備份檔還原」。清除後也可以用雲端同步下載回來；都沒有的話，持倉要重新輸入。雲端 Gist 與 Worker 的資料不會被刪。</p>
+        <p>清除會刪掉<b>這台裝置</b>上的持倉、交易、提醒、還原點和 API 設定。有備份檔的話，請取消，改按「從備份檔還原」。清除後也可以用雲端同步下載回來（要有 GitHub token、Gist ID 和 Gist 加密密碼）；都沒有的話，持倉要重新輸入。雲端 Gist 與 Worker 的資料不會被刪。</p>
         <label>確定要清除，請輸入「清除」：<input type="text" name="word" autocomplete="off"></label>`,
       actions: [{text: '清除這台裝置的資料', cls: 'danger', run: async d => {
         if(d.querySelector('[name=word]').value.trim() !== '清除') return '請輸入「清除」兩個字。';

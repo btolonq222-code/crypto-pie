@@ -398,7 +398,7 @@ function renderSyncOverview(){
   const rows = [], full = [], when = ts => ts ? fmtTime(ts) : '尚未成功過';
   const failed = syncInfo.errAt && syncInfo.errAt > (syncInfo.okAt || 0);
   rows.push(['雲端同步', !syncCfg.token ? '<span class="muted">尚未設定</span>'
-    : `GitHub Gist，帳號 <b>${syncInfo.owner ? esc(syncInfo.owner) : '（同步一次後顯示）'}</b>，Gist ID ${syncCfg.gist ? esc(syncCfg.gist.slice(0, 6)) + '…' : '（上傳後建立）'}，${syncCfg.auto ? '自動' : '手動'}、${syncCfg.pass ? '已加密' : '<span class="warn">未加密</span>'}`,
+    : `GitHub Gist，帳號 <b>${syncInfo.owner ? esc(syncInfo.owner) : '（同步一次後顯示）'}</b>，Gist ID ${syncCfg.gist ? esc(syncCfg.gist.slice(0, 6)) + '…' : '（上傳後建立）'}，${syncCfg.auto ? '自動' : '手動'}、${syncInfo.plain ? '<span class="warn">雲端資料未加密</span>' : syncCfg.pass ? '已加密' : '<span class="warn">未設定 Gist 加密密碼，不會上傳</span>'}`,
     syncCfg.token ? `上次成功同步：${when(syncInfo.okAt)}${syncInfo.okAt && syncInfo.kind ? `（${esc(syncInfo.kind)}）` : ''}${failed ? `<br><span class="warn">⚠ ${fmtTime(syncInfo.errAt)} 失敗：${esc(syncInfo.err || '')}</span>` : ''}` : '-', !syncCfg.token ? 'off' : failed ? 'bad' : syncInfo.okAt ? 'ok' : 'wait']);
   if(!acctReady()) full.push(...rows);
   if(acctReady()){
@@ -438,8 +438,9 @@ function renderSyncOverview(){
   document.querySelectorAll('.sync-overview').forEach(el=>setHtml(el, `<table class="sync-table"><tbody>${rows.map(r=>`<tr><th scope="row">${r[0]}</th><td>${r[1]}</td><td>${r[2]}</td></tr>`).join('')}</tbody></table>`));
   const chip = $('sync-chip');
   chip.hidden = !syncCfg.token;
-  chip.textContent = failed ? '⚠ 雲端同步失敗' : syncInfo.okAt ? `☁ 已同步 ${fmtTime(syncInfo.okAt)}` : '☁ 尚未同步';
-  chip.classList.toggle('warn', !!failed);
+  $('sync-plain').hidden = !(syncCfg.token && syncCfg.gist && syncInfo.plain);
+  chip.textContent = failed ? '⚠ 雲端同步失敗' : syncInfo.plain ? '⚠ 雲端資料未加密' : syncInfo.okAt ? `☁ 已同步 ${fmtTime(syncInfo.okAt)}` : '☁ 尚未同步';
+  chip.classList.toggle('warn', !!(failed || syncInfo.plain));
 }
 
 /* ================= 初始化（initApp 呼叫） ================= */

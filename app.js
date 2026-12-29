@@ -2651,32 +2651,49 @@ function importBackup(data){
 }
 
 /* ================= 雲端同步（GitHub Gist） ================= */
-// 資料（同匯出的備份 JSON，加上 updatedAt）存在使用者自己的私人 Gist；有設密碼時用 AES-GCM 加密。
+// 資料（同匯出的備份 JSON，加上 updatedAt）用「Gist 加密密碼」加密後，存在使用者自己的私人 Gist；沒有密碼就不上傳，雲端只會有密文。
+// 目前格式見 lock.js 的 encryptGist；另外讀得懂兩種舊格式：AES-GCM-PBKDF2（200,000 次，下次上傳時換成新格式）和未加密的 JSON。
+// 雲端是未加密的舊資料時：照常讀取，但提示使用者加密，使用者選擇之前不自動上傳。
 // 衝突判斷：本機修改時間 local_updated_at 與雲端 updatedAt，對照上次同步時記下的 sync_state。
 const SYNC_FILE = 'crypto-pie-data.json';
 const localUpdatedAt = () => Number(localStorage.getItem('local_updated_at')) || 0;
 function b64(u8){ let x = ''; for(let i = 0; i < u8.length; i += 0x8000) x += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(x); }
 const unb64 = x => Uint8Array.from(atob(x), c=>c.charCodeAt(0));
+// 交易所金鑰與舊版雲端資料用的金鑰（200,000 次）；新的雲端資料改用 LOCK.encryptGist
 async function syncKey(pass, salt){
   if(!(globalThis.crypto && crypto.subtle)) throw new Error('這個瀏覽器環境不支援加密（需要 https）');
   const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
   return crypto.subtle.deriveKey({name:'PBKDF2', salt, iterations:200000, hash:'SHA-256'}, base, {name:'AES-GCM', length:256}, false, ['encrypt', 'decrypt']);
 }
-async function encodePayload(obj){
-  const json = JSON.stringify(obj);
-  if(!syncCfg.pass) return json;
-  const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
-  const ct = new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM', iv}, await syncKey(syncCfg.pass, salt), new TextEncoder().encode(json)));
-  return JSON.stringify({enc:'AES-GCM-PBKDF2', updatedAt: obj.updatedAt, salt: b64(salt), iv: b64(iv), data: b64(ct)});
+// code：pass = 解不開、bad = 內容不是這個網站的資料（手動上傳時可以選擇覆蓋）；其他錯誤一律中止
+const syncErr = (code, msg) => Object.assign(new Error(msg), {code});
+const GIST_PASS_ERR = '解不開雲端資料：Gist 加密密碼不對，或雲端資料已損壞。這台裝置的資料沒有改變。';
+function gistCryptoCheck(){
+  if(!lockReady()) throw syncErr('env', '加密程式（lock.js）沒有載入，請重新整理後再試');
+  if(!LOCK.supported()) throw syncErr('env', '這個瀏覽器環境不支援加密（需要 https）');
 }
+async function encodePayload(obj){
+  if(!syncCfg.pass) throw syncErr('nopass', '還沒設定 Gist 加密密碼，沒有上傳任何資料。請填入密碼並按「儲存設定」');
+  gistCryptoCheck();
+  return JSON.stringify(await LOCK.encryptGist(obj, syncCfg.pass));
+}
+// 回傳 {data, plain}；plain：雲端這份是未加密的舊格式
 async function decodePayload(text){
-  const o = JSON.parse(text);
-  if(!o || !o.enc) return o;
-  if(!syncCfg.pass) throw new Error('雲端資料有加密，請填入加密密碼');
-  let pt;
-  try{ pt = await crypto.subtle.decrypt({name:'AES-GCM', iv: unb64(o.iv)}, await syncKey(syncCfg.pass, unb64(o.salt)), unb64(o.data)); }
-  catch(e){ throw new Error('解密失敗，加密密碼可能不對'); }
-  return JSON.parse(new TextDecoder().decode(pt));
+  let o;
+  try{ o = JSON.parse(text); }catch(e){ throw syncErr('bad', '雲端內容不是有效的資料'); }
+  if(!o || !o.enc){
+    if(!o || !((Array.isArray(o.portfolios) && o.portfolios.length) || (o.cryptos && o.holding))) throw syncErr('bad', '雲端內容不是這個網站的資料');
+    return {data: o, plain: true};
+  }
+  if(!syncCfg.pass) throw syncErr('nopass', '雲端資料有加密，請填入 Gist 加密密碼並按「儲存設定」');
+  gistCryptoCheck();
+  if(LOCK.isEncGist(o) && o.v !== 1) throw syncErr('ver', '雲端資料是較新版本的格式，請重新整理網頁後再試');
+  if(!LOCK.isEncGist(o) && o.enc !== 'AES-GCM-PBKDF2') throw syncErr('bad', '雲端內容不是這個網站的同步資料');
+  try{
+    if(LOCK.isEncGist(o)) return {data: await LOCK.decryptGist(o, syncCfg.pass), plain: false};
+    const pt = await crypto.subtle.decrypt({name:'AES-GCM', iv: unb64(o.iv)}, await syncKey(syncCfg.pass, unb64(o.salt)), unb64(o.data));
+    return {data: JSON.parse(new TextDecoder().decode(pt)), plain: false};
+  }catch(e){ throw syncErr('pass', GIST_PASS_ERR); }
 }
 async function gh(method, path, body){
   const headers = {'Authorization': 'Bearer ' + syncCfg.token, 'Accept': 'application/vnd.github+json'};
@@ -2689,17 +2706,23 @@ async function gh(method, path, body){
   if(j && j.owner && j.owner.login) syncInfo.owner = String(j.owner.login); // 顯示同步到哪個帳號
   return j;
 }
+// 回傳 {data, plain}；雲端還沒有這個檔案時回傳 null
 async function fetchRemote(){
   const g = await gh('GET', `/gists/${encodeURIComponent(syncCfg.gist)}`);
   const f = g.files && g.files[SYNC_FILE];
-  if(!f) return null;
-  let text = f.content;
-  if(f.truncated){ // 超過 1 MB 時 API 只給部分內容
-    const r = await fetch(f.raw_url);
-    if(!r.ok) throw new Error('下載完整內容失敗');
-    text = await r.text();
+  let r = null;
+  if(f){
+    let text = f.content;
+    if(f.truncated){ // 超過 1 MB 時 API 只給部分內容
+      const x = await fetch(f.raw_url);
+      if(!x.ok) throw new Error('下載完整內容失敗');
+      text = await x.text();
+    }
+    r = await decodePayload(text);
   }
-  return decodePayload(text);
+  const plain = !!(r && r.plain);
+  if(plain !== !!syncInfo.plain) noteSync({plain});
+  return r;
 }
 function setSyncStatus(msg, warn){
   const el = $('sync-status');
@@ -2709,6 +2732,11 @@ function setSyncStatus(msg, warn){
   if(/^(上傳|下載)失敗/.test(msg)) noteSync({errAt: Date.now(), err: msg});
 }
 function renderSyncBtn(){ $('sync-toggle').textContent = syncCfg.auto && syncCfg.token ? '☁ 自動同步中' : '☁ 雲端同步'; }
+function renderSyncPassHint(){
+  const v = $('sync-pass').value, s = v && lockReady() ? LOCK.strength(v) : null;
+  $('sync-pass-hint').textContent = s && s.level < 3 ? '密碼強度：' + s.text : '';
+  $('sync-pass-hint').className = s && s.level < 2 ? 'warn' : 'muted';
+}
 function toggleSyncPanel(){
   const el = $('sync-panel');
   el.hidden = !el.hidden;
@@ -2717,35 +2745,94 @@ function toggleSyncPanel(){
   $('sync-gist').value = syncCfg.gist || '';
   $('sync-pass').value = syncCfg.pass || '';
   $('sync-auto').checked = !!syncCfg.auto;
+  renderSyncPassHint();
 }
 function saveSyncCfg(){
   const n = {token: $('sync-token').value.trim(), gist: $('sync-gist').value.trim().replace(/[#?].*$/, '').replace(/.*\//, ''),
              pass: $('sync-pass').value, auto: $('sync-auto').checked};
-  if(n.gist !== syncCfg.gist || n.pass !== syncCfg.pass) syncState = {}; // 換了 Gist 或密碼：重新判斷新舊
+  if(n.gist !== syncCfg.gist) syncState = {}; // 換了 Gist：重新判斷新舊（只換密碼時，雲端資料的修改時間不變，不用重來）
   if(n.gist !== syncCfg.gist || n.token !== syncCfg.token){ syncInfo = {}; saveJSON('sync_info', syncInfo); } // 換了帳號或 Gist：舊的紀錄不適用
   syncCfg = n;
+  syncPlainAsked = false;
   saveJSON('sync_cfg', syncCfg);
   saveJSON('sync_state', syncState);
   $('sync-gist').value = n.gist;
   renderSyncBtn();
   renderSyncOverview();
-  setSyncStatus(n.token ? '設定已儲存。' : '設定已儲存（沒有 token，不會同步）。');
+  setSyncStatus(!n.token ? '設定已儲存（沒有 token，不會同步）。' : n.pass ? '設定已儲存。' : '設定已儲存，但還沒設定 Gist 加密密碼，不會上傳。', !!n.token && !n.pass);
   if(n.auto && n.token) n.gist ? syncPull(false) : syncPush(false);
 }
-async function syncPush(manual){
+/* ---------- 雲端是未加密的舊資料：提示加密 ---------- */
+let syncPlainAsked = false; // 自動同步時，每次開頁（或儲存設定後）只主動問一次；設定面板會一直顯示提示
+const SYNC_PLAIN_PAUSED = '雲端這份資料還沒加密，已暫停自動上傳。請按「立即加密並重新上傳」。';
+function askEncryptRemote(auto = false){
+  if(auto && (syncPlainAsked || document.hidden || document.querySelector('dialog[open]') || document.documentElement.classList.contains('locked'))) return;
+  if(!lockReady()){ setSyncStatus('加密程式（lock.js）沒有載入，請重新整理後再試。', true); return; }
+  syncPlainAsked = true;
+  const need = !syncCfg.pass;
+  const d = pageDialog({title: '雲端這份資料還沒加密', cancel: '稍後再說',
+    body: `<p>你的 Gist 裡是舊版的<b>未加密</b>資料，知道網址的人都看得到。要現在加密並重新上傳嗎？只會加密雲端那一份，內容和這台裝置的資料都不變。</p>
+      <p>選「稍後再說」時雲端維持原狀，並暫停自動上傳。</p>${need ? `<p class="warn">Gist 加密密碼和網站的解鎖密碼是兩把不同的密碼。<b>忘記 Gist 加密密碼，雲端這份備份就救不回來</b>，請另外記在安全的地方。</p>${newPassHtml('Gist 加密密碼')}` : '<p class="muted">會使用你已經設定的 Gist 加密密碼。</p>'}`,
+    actions: [{text: '立即加密並重新上傳', run: async dd => {
+      const e = need ? newPassError(dd) : '';
+      if(e) return e;
+      if(syncBusy) return '正在同步，請稍候再按一次。';
+      if(need){ syncCfg.pass = dlgVal(dd, 'p1'); $('sync-pass').value = syncCfg.pass; saveJSON('sync_cfg', syncCfg); renderSyncPassHint(); }
+      await encryptRemote();
+      setTimeout(()=>{ gistEncryptedNote(); if(syncCfg.auto) syncPull(false); }, 0);
+    }}]});
+  if(need) bindPassHint(d);
+}
+// 把雲端現有的明文換成密文（重新讀一次，避免用到舊內容）；不動本機資料。失敗時丟出錯誤，雲端維持原狀
+async function encryptRemote(){
+  syncBusy = true;
+  try{
+    const r = await fetchRemote();
+    if(r && r.plain) await gh('PATCH', `/gists/${encodeURIComponent(syncCfg.gist)}`, {files: {[SYNC_FILE]: {content: await encodePayload(r.data)}}});
+    setSyncStatus(`雲端資料已加密（${fmtTime(Date.now())}）。`);
+    noteSync({okAt: Date.now(), kind: '加密', plain: false});
+  }finally{ syncBusy = false; }
+}
+// Gist 會保留修改紀錄：加密之後，舊的明文版本仍然看得到，要由使用者自己刪除
+function gistEncryptedNote(){
+  pageDialog({title: '雲端資料已加密', cancel: '知道了',
+    body: `<p>Gist 目前的內容已經是密文，其他裝置請填入同一組 Gist 加密密碼。</p>
+      <p class="warn"><b>GitHub 會保留修改紀錄，之前未加密的版本仍留在<a href="https://gist.github.com/${encodeURIComponent(syncCfg.gist)}/revisions" target="_blank" rel="noopener">這個 Gist 的歷史版本</a>裡。</b></p>
+      <p>要完全移除：清空「Gist ID」，按「儲存設定」再按「上傳」，會建立一個只有密文的新 Gist；把新的 Gist ID 填到其他裝置，確認都能下載後，再到 GitHub 刪除舊的 Gist。</p>`});
+}
+// 手動上傳，但雲端那份用目前的密碼解不開（換過密碼、忘記密碼或內容損壞）：確認後才覆蓋
+function askReplaceRemote(why){
+  if(!lockReady()) return;
+  pageDialog({title: '要覆蓋解不開的雲端資料嗎？', danger: true,
+    body: `<p>${esc(why)}</p><p><b>如果只是打錯密碼，請按「取消」</b>，改正 Gist 加密密碼後再試。</p>
+      <p class="warn">如果你換了新密碼，或忘記舊密碼，可以用這台裝置的資料和目前的密碼重新加密上傳。雲端原本那一份會被取代，其他裝置還沒下載的修改會遺失。</p>`,
+    actions: [{text: '用這台裝置的資料覆蓋雲端', cls: 'danger', run: ()=>{ setTimeout(()=>syncPush(true, true), 0); }}]});
+}
+// replace：使用者已確認要覆蓋解不開的雲端資料
+async function syncPush(manual, replace = false){
   if(syncBusy) return;
   if(!syncCfg.token){ if(manual) alert('請先填入 GitHub token 並按「儲存設定」。'); return; }
   syncBusy = true;
   setSyncStatus('上傳中…');
+  let after = null;
   try{
+    if(!syncCfg.pass && (manual || !syncCfg.gist)) throw syncErr('nopass', '還沒設定 Gist 加密密碼，沒有上傳任何資料。請填入密碼並按「儲存設定」'); // 自動上傳先看雲端是不是未加密的舊資料，要提示而不是報錯
+    let wasPlain = false;
     if(syncCfg.gist){
-      // 先看雲端有沒有別台裝置的新資料，避免蓋掉
-      const remote = await fetchRemote().catch(e=>{ if(/解密|加密/.test(e.message)) throw e; return null; });
-      const rAt = remote ? Number(remote.updatedAt) || 0 : 0;
+      // 先看雲端有沒有別台裝置的新資料，避免蓋掉；讀不到就中止，不能當成沒有資料
+      let remote = null;
+      try{ remote = await fetchRemote(); }
+      catch(e){
+        const unreadable = e.code === 'pass' || e.code === 'bad';
+        if(!(unreadable && replace)){ if(unreadable && manual) after = ()=>askReplaceRemote(e.message); throw e; }
+      }
+      const rAt = remote ? Number(remote.data.updatedAt) || 0 : 0;
+      wasPlain = !!(remote && remote.plain);
       if(rAt > (syncState.remoteAt || 0)){
-        if(!manual){ syncBusy = false; await syncPull(false); return; }
+        if(!manual){ after = ()=>syncPull(false); return; }
         if(!confirm(`雲端有其他裝置在 ${fmtTime(rAt)} 修改的資料，確定要用本機資料覆蓋嗎？`)){ setSyncStatus('已取消上傳。'); return; }
       }
+      if(wasPlain && !manual){ setSyncStatus(SYNC_PLAIN_PAUSED, true); after = ()=>askEncryptRemote(true); return; }
     }
     const updatedAt = localUpdatedAt() || Date.now();
     const files = {[SYNC_FILE]: {content: await encodePayload(Object.assign(buildBackup(), {updatedAt}))}};
@@ -2758,10 +2845,11 @@ async function syncPush(manual){
     }
     syncState = {lastSyncAt: updatedAt, remoteAt: updatedAt};
     saveJSON('sync_state', syncState);
-    setSyncStatus(`已上傳（${fmtTime(Date.now())}）。`);
-    noteSync({okAt: Date.now(), kind: '上傳'});
+    setSyncStatus(`已加密上傳（${fmtTime(Date.now())}）。`);
+    noteSync({okAt: Date.now(), kind: '上傳', plain: false});
+    if(wasPlain) after = gistEncryptedNote;
   }catch(e){ setSyncStatus('上傳失敗：' + e.message, true); }
-  finally{ syncBusy = false; }
+  finally{ syncBusy = false; if(after) after(); }
 }
 async function syncPull(manual){
   if(syncBusy) return;
@@ -2769,10 +2857,12 @@ async function syncPull(manual){
   syncBusy = true;
   lastPullAt = Date.now();
   setSyncStatus('檢查雲端資料中…');
-  let pushAfter = false;
+  let pushAfter = false, plain = false;
   try{
-    const remote = await fetchRemote();
-    if(!remote){ setSyncStatus('雲端還沒有資料，可以先上傳。'); return; }
+    const r = await fetchRemote();
+    if(!r){ setSyncStatus('雲端還沒有資料，可以先上傳。'); return; }
+    const remote = r.data;
+    plain = r.plain;
     const rAt = Number(remote.updatedAt) || 0;
     const localDirty = localUpdatedAt() > (syncState.lastSyncAt || 0);
     const remoteNew = rAt > (syncState.remoteAt || 0);
@@ -2801,7 +2891,8 @@ async function syncPull(manual){
   }catch(e){ setSyncStatus('下載失敗：' + e.message, true); }
   finally{
     syncBusy = false;
-    if(pushAfter) syncPush(false);
+    if(plain){ if(pushAfter) setSyncStatus(SYNC_PLAIN_PAUSED, true); askEncryptRemote(!manual); }
+    else if(pushAfter) syncPush(false);
   }
 }
 // 自動同步：開頁、回到分頁、每 10 分鐘檢查雲端；切到背景時把還沒上傳的修改送出
